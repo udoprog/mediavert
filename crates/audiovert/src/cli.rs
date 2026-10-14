@@ -286,6 +286,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
     }
 
     let total = tasks.tasks.len();
+    let mut failed = HashSet::new();
 
     for c in &mut tasks.tasks {
         if c.is_completed() {
@@ -317,6 +318,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
                 && let Err(e) = fs::remove_file(&path)
             {
                 error!(o, "{e}");
+                failed.insert(c.index);
             }
         }
 
@@ -341,6 +343,12 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
 
                     let mut command = Command::new(&config.ffmpeg);
                     command.args(["-hide_banner", "-loglevel", "error"]);
+
+                    // Keeps ffmpeg off the terminal; archive sources are piped through stdin.
+                    if archive.is_none() {
+                        command.arg("-nostdin");
+                    }
+
                     command.args([OsStr::new("-i"), argument]);
 
                     if !config.meta_internal {
@@ -372,33 +380,31 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
                         let mut o = o.indent(1);
 
                         if !config.dry_run {
-                            if let Some((archive, path)) = archive {
+                            let status = if let Some((archive, path)) = archive {
                                 command.stdin(Stdio::piped());
-
-                                let status = match write_source_to_stdin(
-                                    &mut command,
-                                    &tasks.db,
-                                    archive,
-                                    path,
-                                ) {
-                                    Ok(status) => status,
-                                    Err(e) => {
-                                        error!(o, "{e}");
-                                        continue;
-                                    }
-                                };
-
-                                *converted = status.success();
+                                write_source_to_stdin(&mut command, &tasks.db, archive, path)
+                                    .map_err(|e| format!("{e:#}"))
                             } else {
-                                let status = match command.status() {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        error!(o, "{e}");
-                                        continue;
-                                    }
-                                };
+                                command
+                                    .status()
+                                    .map_err(|e| format!("{}: {e}", shell::path(&config.ffmpeg)))
+                            };
 
-                                *converted = status.success();
+                            let status = match status {
+                                Ok(status) => status,
+                                Err(e) => {
+                                    error!(o, "{e}");
+                                    continue;
+                                }
+                            };
+
+                            *converted = status.success();
+
+                            if !*converted {
+                                error!(o, "ffmpeg failed: {status}");
+                                let mut o = o.indent(1);
+                                tasks.db.dump(&mut o, &c.source)?;
+                                continue;
                             }
                         } else {
                             *converted = true;
@@ -482,6 +488,14 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
         }
     }
 
+    failed.extend(
+        tasks
+            .tasks
+            .iter()
+            .filter(|c| !c.is_completed())
+            .map(|c| c.index),
+    );
+
     let mut n = 0u32;
 
     // A source is trashed once, and only if every task reading it completed.
@@ -553,6 +567,8 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
         }
     }
 
+    let trash_total = tasks.to_trash.len();
+    let mut trash_failed = 0usize;
     let mut check_empty = Vec::new();
     let mut taken = HashSet::new();
 
@@ -583,6 +599,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
 
         if let Err(e) = result {
             error!(o, "{e}");
+            trash_failed += 1;
 
             if let Some(path) = path.parent() {
                 check_empty.push(path.to_path_buf());
@@ -609,6 +626,22 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
         } else {
             continue;
         }
+    }
+
+    let mut failures = Vec::new();
+
+    if !failed.is_empty() {
+        failures.push(format!("{} of {total} tasks failed", failed.len()));
+    }
+
+    if trash_failed > 0 {
+        failures.push(format!(
+            "{trash_failed} of {trash_total} files could not be trashed"
+        ));
+    }
+
+    if !failures.is_empty() {
+        bail!("{}", failures.join(", "));
     }
 
     Ok(())
@@ -694,13 +727,25 @@ fn write_source_to_stdin(
     archive: ArchiveId,
     path: &RelativePath,
 ) -> Result<ExitStatus> {
-    let mut child = command.spawn().context("spawning process")?;
     let contents = archives
         .archive_contents(archive, path)
         .context("reading source contents")?;
-    let mut stdin = child.stdin.take().context("missing stdin")?;
-    stdin.write_all(&contents).context("writing to stdin")?;
-    stdin.flush().context("flushing stdin")?;
-    drop(stdin);
-    child.wait().context("waiting for process")
+    let mut child = command.spawn().context("spawning process")?;
+
+    let written = match child.stdin.take() {
+        Some(mut stdin) => stdin
+            .write_all(&contents)
+            .and_then(|()| stdin.flush())
+            .context("writing to stdin"),
+        None => Err(anyhow::anyhow!("missing stdin")),
+    };
+
+    let status = child.wait().context("waiting for process")?;
+
+    // A process which exits early breaks the pipe, its status says why.
+    if status.success() {
+        written?;
+    }
+
+    Ok(status)
 }
