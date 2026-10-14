@@ -395,6 +395,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
                                 Ok(status) => status,
                                 Err(e) => {
                                     error!(o, "{e}");
+                                    discard_part(&mut o, config, part_path)?;
                                     continue;
                                 }
                             };
@@ -405,6 +406,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
                                 error!(o, "ffmpeg failed: {status}");
                                 let mut o = o.indent(1);
                                 tasks.db.dump(&mut o, &c.source)?;
+                                discard_part(&mut o, config, part_path)?;
                                 continue;
                             }
                         } else {
@@ -423,6 +425,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
                             if !config.dry_run {
                                 if let Err(e) = meta.tag_file(to, part_path) {
                                     error!(o, "{e}");
+                                    discard_part(&mut o, config, part_path)?;
                                 } else {
                                     *tagged = true;
                                 }
@@ -451,6 +454,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
                         if !config.dry_run {
                             if let Err(e) = fs::rename(part_path, &c.to_path) {
                                 error!(o, "{e}");
+                                discard_part(&mut o, config, part_path)?;
                             } else {
                                 c.moved = true;
                             }
@@ -632,6 +636,21 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
 
 /// Moves `from` into the trash without ever replacing an existing file, by
 /// hard-linking it to the first free name and then removing the source.
+/// Removes the partial file of a failed conversion, reporting if that fails.
+fn discard_part(o: &mut Out<'_>, config: &Config, part_path: &Path) -> Result<()> {
+    if config.dry_run {
+        return Ok(());
+    }
+
+    if let Err(e) = fs::remove_file(part_path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        error!(o, "removing {}: {e}", shell::path(part_path));
+    }
+
+    Ok(())
+}
+
 fn move_to_trash(
     from: &Path,
     trash: &Path,
