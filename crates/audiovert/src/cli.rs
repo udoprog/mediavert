@@ -1,6 +1,6 @@
 use core::cell::Cell;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -484,25 +484,41 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
 
     let mut n = 0u32;
 
-    for c in tasks.tasks.iter().filter(|c| c.is_completed()) {
-        if !config.trash_source {
+    // A source is trashed once, and only if every task reading it completed.
+    // Trashing is meaningless for a source that was moved away.
+    let mut sources = Vec::new();
+    let mut trashable = HashMap::new();
+
+    if config.trash_source {
+        for c in &tasks.tasks {
+            let Source::File { file } = c.source else {
+                continue;
+            };
+
+            let ok = c.is_completed()
+                && !matches!(
+                    c.kind,
+                    TaskKind::Transfer {
+                        kind: TransferKind::Move
+                    }
+                );
+
+            trashable
+                .entry(file)
+                .and_modify(|e: &mut bool| *e &= ok)
+                .or_insert_with(|| {
+                    sources.push(file);
+                    ok
+                });
+        }
+    }
+
+    for file in sources {
+        if !trashable[&file] {
             continue;
         }
 
-        // NB: Trashing is meaningless for moved files.
-        if matches!(
-            c.kind,
-            TaskKind::Transfer {
-                kind: TransferKind::Move
-            }
-        ) {
-            continue;
-        }
-
-        let path = match &c.source {
-            Source::Archive { .. } => continue,
-            Source::File { file } => tasks.db.file(*file)?,
-        };
+        let path = tasks.db.file(file)?;
 
         let new;
 
