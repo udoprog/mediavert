@@ -55,18 +55,23 @@
 //! `--pick / -p` argument. This lets you specify how a book should be picked
 //! depending on which volume it is part of.
 //!
-//! > For the most up-to-date information, se `--help`.
+//! > For the most up-to-date information, see `--help`.
 //!
 //! <br>
 //!
 //! #### Pick books with `--pick`
 //!
-//! Format: `[from=]to` where `from` is an book number or range to match.
+//! Format: `[from=]to`, where several predicates can be separated by commas.
+//! Predicates with a `from` are tried before those without.
 //!
-//! The range in `from` is specified as `n..m` (exclusive), `n..=m` (inclusive),
-//! or `n..` (open-ended) or `..` (all). The `to` target can be `first`, `last`,
-//! `most-pages`, a zero-based index, or a regular expression for the exact
-//! match to pick.
+//! The `from` is a book number, a range or a `/regex/`. A range is `n..m`
+//! (exclusive), `n..=m` (inclusive), `n..` (open-ended), `..m`, `..=m` or `..`
+//! (all), and must be followed by `=to`. With a `/regex/`, `to` picks among the
+//! books whose title matches it.
+//!
+//! The `to` target can be `first`, `last`, `most-pages`, `largest`, `smallest`, a
+//! zero-based index, or a regular expression picking the first book whose title
+//! matches. Write a regular expression as `/regex/` if it contains `,` or `=`.
 //!
 //! Examples:
 //! - `-p most-pages` picks the match with the most pages for all books.
@@ -74,7 +79,8 @@
 //! - `-p 3=1` picks the second match for book number 3.
 //! - `-p 1..=5=most-pages` picks the match with the most pages for books 1
 //!   through 5.
-//! - `-p fix` will match *any* book that contains the string `fix`.
+//! - `-p fix` or `-p /fix/` picks the first book whose title contains `fix`.
+//! - `-p /fix/=last` picks the last book whose title contains `fix`.
 //!
 //! [examples]: https://github.com/udoprog/bookvert/tree/main/examples
 

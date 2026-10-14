@@ -48,12 +48,18 @@ pub struct Bookvert {
     name: Option<String>,
     /// When there are more than one book, specify a predicate for how to pick.
     ///
-    /// Format: [from=]to where from is an book number or range to match.
+    /// Format: [from=]to, where several predicates can be separated by
+    /// commas. Predicates with a from are tried before those without.
     ///
-    /// The range in from is specified as n..m (exclusive), n..=m (inclusive),
-    /// or n.. (open-ended) or .. (all). The to target can be first, last,
-    /// most-pages, a zero-based index, or a regular expression for the exact
-    /// match to pick.
+    /// The from is a book number, a range or a /regex/. A range is n..m
+    /// (exclusive), n..=m (inclusive), n.. (open-ended), ..m, ..=m or ..
+    /// (all), and must be followed by =to. With a /regex/, to picks among
+    /// the books whose title matches it.
+    ///
+    /// The to target can be first, last, most-pages, largest, smallest, a
+    /// zero-based index, or a regular expression picking the first book
+    /// whose title matches. Write a regular expression as /regex/ if it
+    /// contains ',' or '='.
     ///
     /// Examples:
     /// - -p most-pages picks the match with the most pages for all books.
@@ -61,9 +67,8 @@ pub struct Bookvert {
     /// - -p 3=1 picks the second match for book number 3.
     /// - -p 1..=5=most-pages picks the match with the most pages for books 1
     ///   through 5.
-    /// - -p fix' will match *any* book that contains the string fix.
-    /// - -p /pattern/[=to] will match any book with a title matching the regex
-    ///   pattern.
+    /// - -p fix or -p /fix/ picks the first book whose title contains fix.
+    /// - -p /fix/=last picks the last book whose title contains fix.
     #[arg(long, short = 'p', verbatim_doc_comment)]
     pick: Vec<String>,
     /// Overwrite existing files.
@@ -210,12 +215,18 @@ impl FromStr for To {
             "most-pages" => Ok(To::MostPages),
             "largest" => Ok(To::Largest),
             "smallest" => Ok(To::Smallest),
+            "" => Err(anyhow!("Missing pick target")),
             s => {
                 if let Ok(n) = s.parse::<usize>() {
                     return Ok(To::Index(n));
                 }
 
-                let re = Regex::new(s).with_context(|| anyhow!("Parsing regex '{s}'"))?;
+                let re = match s.strip_prefix('/').and_then(|s| s.strip_suffix('/')) {
+                    Some(re) => re,
+                    None => s,
+                };
+
+                let re = Regex::new(re).with_context(|| anyhow!("Parsing regex '{re}'"))?;
                 Ok(To::Regex(re))
             }
         }
@@ -250,17 +261,51 @@ enum Pat {
 }
 
 impl Pat {
-    fn matches_volume(&self, c: &Volume) -> bool {
-        match *self {
-            Pat::Full => true,
-            Pat::Regex(ref re) => c.books.iter().any(|b| re.is_match(&b.name)),
-            Pat::Single(n) => n == c.number,
-            Pat::RangeInclusive(start, end) => (start..=end).contains(&c.number),
-            Pat::Range(start, end) => (start..end).contains(&c.number),
-            Pat::RangeOpen(start) => (start..).contains(&c.number),
-            Pat::RangeTo(end) => (..end).contains(&c.number),
-            Pat::RangeToInclusive(end) => (..=end).contains(&c.number),
+    /// Parses a book number or a range of book numbers, returning `None` if
+    /// the input is neither.
+    fn parse_range(s: &str) -> Result<Option<Pat>> {
+        let s = s.trim();
+
+        if let Some((from, to)) = s.split_once("..=") {
+            let from = from.trim();
+
+            if from.is_empty() {
+                let to = to.trim().parse()?;
+                return Ok(Some(Pat::RangeToInclusive(to)));
+            }
+
+            let from = from.parse()?;
+            let to = to.trim().parse()?;
+            return Ok(Some(Pat::RangeInclusive(from, to)));
+        };
+
+        if let Some((from, to)) = s.split_once("..") {
+            let from = from.trim();
+            let to = to.trim();
+
+            if from.is_empty() {
+                if to.is_empty() {
+                    return Ok(Some(Pat::Full));
+                }
+
+                let to = to.parse()?;
+                return Ok(Some(Pat::RangeTo(to)));
+            }
+
+            let from = from.parse()?;
+
+            if to.is_empty() {
+                return Ok(Some(Pat::RangeOpen(from)));
+            }
+
+            let to = to.parse()?;
+            return Ok(Some(Pat::Range(from, to)));
+        };
+
+        if let Ok(n) = s.parse::<u32>() {
+            return Ok(Some(Pat::Single(n)));
         }
+        Ok(None)
     }
 
     /// Returns true if the book number matches the predicate.
@@ -292,44 +337,8 @@ impl FromStr for Pat {
             return Ok(Pat::Regex(regex));
         }
 
-        if let Some((from, to)) = s.split_once("..=") {
-            let from = from.trim();
-
-            if from.is_empty() {
-                let to = to.trim().parse()?;
-                return Ok(Pat::RangeToInclusive(to));
-            }
-
-            let from = from.parse()?;
-            let to = to.trim().parse()?;
-            return Ok(Pat::RangeInclusive(from, to));
-        };
-
-        if let Some((from, to)) = s.split_once("..") {
-            let from = from.trim();
-            let to = to.trim();
-
-            if from.is_empty() {
-                if to.is_empty() {
-                    return Ok(Pat::Full);
-                }
-
-                let to = to.parse()?;
-                return Ok(Pat::RangeTo(to));
-            }
-
-            let from = from.parse()?;
-
-            if to.is_empty() {
-                return Ok(Pat::RangeOpen(from));
-            }
-
-            let to = to.parse()?;
-            return Ok(Pat::Range(from, to));
-        };
-
-        if let Ok(n) = s.parse::<u32>() {
-            return Ok(Pat::Single(n));
+        if let Some(pat) = Pat::parse_range(s)? {
+            return Ok(pat);
         }
 
         let regex = Regex::new(s)?;
@@ -338,10 +347,32 @@ impl FromStr for Pat {
 }
 
 struct Match {
-    /// The predicate only applies to the specified book number.
+    /// Which volumes, or with a regex which books, the target applies to.
     from: Pat,
     /// The target to pick if the predicate matches.
     to: To,
+}
+
+impl Match {
+    fn pick(&self, volume: &Volume) -> Option<usize> {
+        if let Pat::Regex(re) = &self.from {
+            let (indexes, books): (Vec<_>, Vec<_>) = volume
+                .books
+                .iter()
+                .enumerate()
+                .filter(|(_, book)| re.is_match(&book.name))
+                .map(|(i, book)| (i, book.clone()))
+                .unzip();
+
+            return self.to.pick(&books).map(|i| indexes[i]);
+        }
+
+        if self.from.matches("", volume.number) {
+            return self.to.pick(&volume.books);
+        }
+
+        None
+    }
 }
 
 #[derive(Default)]
@@ -351,29 +382,90 @@ struct Picker {
 }
 
 impl Picker {
-    /// Parse a predicate to add to the picker.
+    /// Parse a comma-separated list of predicates to add to the picker.
     fn parse(&mut self, input: &str) -> Result<()> {
-        for p in input.split(',') {
-            let p = p.trim();
+        let predicates = split_predicates(input)?;
 
-            if let Some((from, to)) = p.rsplit_once('=') {
-                let from = from.trim().parse()?;
-                let to = to.trim().parse()?;
-                self.matches.push(Match { from, to });
+        for p in &predicates {
+            let result = self.parse_one(p.trim());
+
+            if predicates.len() > 1 {
+                result.with_context(|| anyhow!("Parsing '{p}'"))?;
             } else {
-                self.catch_all.push(p.parse()?);
+                result?;
             }
         }
 
         Ok(())
     }
 
+    /// Parse a single `[from=]to` predicate, where `from` is a book number, a
+    /// range or a `/regex/`.
+    fn parse_one(&mut self, p: &str) -> Result<()> {
+        if p.is_empty() {
+            return Err(anyhow!("Empty pick predicate"));
+        }
+
+        if p.starts_with('/') {
+            let end = regex_end(p).context("Missing closing '/' in regex")?;
+            let re = &p[1..end];
+            let rest = p[end + 1..].trim();
+
+            if rest.is_empty() {
+                let re = Regex::new(re).with_context(|| anyhow!("Parsing regex '{re}'"))?;
+                self.catch_all.push(To::Regex(re));
+                return Ok(());
+            }
+
+            let Some(to) = rest.strip_prefix('=') else {
+                return Err(anyhow!("Expected '=' after regex, found '{rest}'"));
+            };
+
+            let re = Regex::new(re).with_context(|| anyhow!("Parsing regex '{re}'"))?;
+            let to = to.trim().parse()?;
+            self.matches.push(Match {
+                from: Pat::Regex(re),
+                to,
+            });
+            return Ok(());
+        }
+
+        // The separator is the first '=' that follows a book number or range,
+        // skipping the '=' of an inclusive range like '..=5'.
+        for (i, _) in p.match_indices('=') {
+            let from = &p[..i];
+
+            if from.ends_with("..")
+                && p[i + 1..]
+                    .trim_start()
+                    .starts_with(|c: char| c.is_ascii_digit())
+            {
+                continue;
+            }
+
+            if let Ok(Some(from)) = Pat::parse_range(from) {
+                let to = p[i + 1..].trim().parse()?;
+                self.matches.push(Match { from, to });
+                return Ok(());
+            }
+        }
+
+        if let Ok(Some(pat)) = Pat::parse_range(p)
+            && !matches!(pat, Pat::Single(..))
+        {
+            return Err(anyhow!(
+                "Range '{p}' has no target, use something like '{p}=first'"
+            ));
+        }
+
+        self.catch_all.push(p.parse()?);
+        Ok(())
+    }
+
     /// Returns the index of the book to pick, or None if no predicate matched.
     fn pick(&self, volume: &Volume) -> Option<usize> {
         for m in &self.matches {
-            if m.from.matches_volume(volume)
-                && let Some(index) = m.to.pick(&volume.books)
-            {
+            if let Some(index) = m.pick(volume) {
                 return Some(index);
             }
         }
@@ -386,6 +478,61 @@ impl Picker {
 
         None
     }
+}
+
+/// Returns the index of the '/' closing a regex that starts at the beginning
+/// of `s`, skipping escaped characters.
+fn regex_end(s: &str) -> Option<usize> {
+    let mut it = s.char_indices().skip(1);
+
+    while let Some((i, c)) = it.next() {
+        match c {
+            '\\' => {
+                it.next();
+            }
+            '/' => return Some(i),
+            _ => {}
+        }
+    }
+
+    None
+}
+
+/// Splits pick predicates on commas, except for commas inside of a `/regex/`
+/// which starts a predicate or follows its '='.
+fn split_predicates(input: &str) -> Result<Vec<&str>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut regex_may_open = true;
+    let mut i = 0;
+
+    while let Some(c) = input[i..].chars().next() {
+        match c {
+            '/' if regex_may_open => {
+                let end = regex_end(&input[i..]).context("Missing closing '/' in regex")?;
+                i += end + 1;
+                regex_may_open = false;
+                continue;
+            }
+            ',' => {
+                out.push(&input[start..i]);
+                start = i + 1;
+                regex_may_open = true;
+            }
+            '=' => {
+                regex_may_open = true;
+            }
+            c if c.is_whitespace() => {}
+            _ => {
+                regex_may_open = false;
+            }
+        }
+
+        i += c.len_utf8();
+    }
+
+    out.push(&input[start..]);
+    Ok(out)
 }
 
 /// Coerce accepted file extensions into their canonical form.
