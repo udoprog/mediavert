@@ -44,20 +44,37 @@ impl Archive {
 
 impl Archive {
     /// Enumerate an archive of the current type.
+    ///
+    /// Entries whose name could escape the directory they are extracted to
+    /// (see [`is_safe`]) are passed to `skipped` instead of `sources`.
     pub fn enumerate(
         &self,
         path: &Path,
         sources: &mut dyn FnMut(&RelativePath, ArchiveMetadata) -> Result<()>,
+        skipped: &mut dyn FnMut(&str),
     ) -> Result<()> {
+        let mut filter = |name: &str, m: ArchiveMetadata| {
+            if is_safe(name) {
+                sources(RelativePath::new(name), m)
+            } else {
+                skipped(name);
+                Ok(())
+            }
+        };
+
         match self {
-            Self::Rar => self::rar::enumerate(path, sources),
-            Self::Zip => self::zip::enumerate(path, sources),
-            Self::_7z => self::_7z::enumerate(path, sources),
+            Self::Rar => self::rar::enumerate(path, &mut filter),
+            Self::Zip => self::zip::enumerate(path, &mut filter),
+            Self::_7z => self::_7z::enumerate(path, &mut filter),
         }
     }
 
     /// Extract the contents of a file inside the archive.
     pub fn contents(&self, archive_path: &Path, path: &RelativePath) -> Result<Option<Vec<u8>>> {
+        if !is_safe(path.as_str()) {
+            return Ok(None);
+        }
+
         match self {
             Archive::Rar => self::rar::contents(archive_path, path),
             Archive::Zip => self::zip::contents(archive_path, path),
@@ -65,18 +82,52 @@ impl Archive {
         }
     }
 
-    /// Extract the contents of a file inside the archive.
+    /// Read every entry of the archive.
+    ///
+    /// Entries with an unsafe name (see [`is_safe`]) have no path.
     pub fn read(
         &self,
         archive_path: &Path,
         reader: &mut dyn FnMut(&mut dyn Entry) -> Result<()>,
     ) -> Result<()> {
+        struct SafeEntry<'a>(&'a mut dyn Entry);
+
+        impl Entry for SafeEntry<'_> {
+            fn path(&self) -> Option<&RelativePath> {
+                self.0.path().filter(|p| is_safe(p.as_str()))
+            }
+
+            fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<()> {
+                self.0.read_to_end(out)
+            }
+        }
+
+        let reader = &mut |e: &mut dyn Entry| reader(&mut SafeEntry(e));
+
         match self {
             Archive::Rar => self::rar::read(archive_path, reader),
             Archive::Zip => self::zip::read(archive_path, reader),
             Archive::_7z => self::_7z::read(archive_path, reader),
         }
     }
+}
+
+/// Test whether an archive entry name stays inside the directory it is
+/// extracted to: it must not be absolute, start with a drive prefix or contain
+/// a `..` segment. Both `/` and `\` count as separators, since archives
+/// written on Windows may use either.
+pub fn is_safe(name: &str) -> bool {
+    if name.starts_with(['/', '\\']) {
+        return false;
+    }
+
+    if let [drive, b':', ..] = name.as_bytes()
+        && drive.is_ascii_alphabetic()
+    {
+        return false;
+    }
+
+    name.split(['/', '\\']).all(|s| s != "..")
 }
 
 impl fmt::Display for Archive {
@@ -100,6 +151,38 @@ impl FromStr for Archive {
             "rar" => Ok(Archive::Rar),
             "7z" => Ok(Archive::_7z),
             _ => Err(ArchiveErr),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe;
+
+    #[test]
+    fn safe_names() {
+        for name in [
+            "",
+            "a.jpg",
+            "dir/a.jpg",
+            "dir\\a.jpg",
+            "a..b/c.jpg",
+            "./a.jpg",
+        ] {
+            assert!(is_safe(name), "{name:?}");
+        }
+
+        for name in [
+            "..",
+            "../a.jpg",
+            "dir/../../a.jpg",
+            "dir\\..\\a.jpg",
+            "/tmp/x/a.jpg",
+            "\\a.jpg",
+            "C:/a.jpg",
+            "c:a.jpg",
+        ] {
+            assert!(!is_safe(name), "{name:?}");
         }
     }
 }

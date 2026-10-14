@@ -12,7 +12,7 @@ type Result<T> = core::result::Result<T, Error>;
 
 pub(super) fn enumerate(
     archive_path: &Path,
-    sources: &mut dyn FnMut(&RelativePath, ArchiveMetadata) -> Result<()>,
+    sources: &mut dyn FnMut(&str, ArchiveMetadata) -> Result<()>,
 ) -> Result<()> {
     let mut file = File::open(archive_path).map_err(Kind::Open)?;
     let password = sevenz_rust2::Password::empty();
@@ -27,7 +27,7 @@ pub(super) fn enumerate(
         for entry in dec.entries() {
             let m = ArchiveMetadata { size: entry.size() };
 
-            sources(RelativePath::new(entry.name()), m)?;
+            sources(entry.name(), m)?;
         }
     }
 

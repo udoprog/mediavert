@@ -13,7 +13,7 @@ type Result<T> = core::result::Result<T, Error>;
 
 pub(super) fn enumerate(
     archive_path: &Path,
-    sources: &mut dyn FnMut(&RelativePath, ArchiveMetadata) -> Result<()>,
+    sources: &mut dyn FnMut(&str, ArchiveMetadata) -> Result<()>,
 ) -> Result<()> {
     let reader = File::open(archive_path).map_err(Kind::Open)?;
     let mut archive = ZipArchive::new(reader).map_err(Kind::ZipOpen)?;
@@ -23,7 +23,7 @@ pub(super) fn enumerate(
 
         let m = ArchiveMetadata { size: file.size() };
 
-        sources(RelativePath::new(file.name()), m)?;
+        sources(file.name(), m)?;
     }
 
     Ok(())

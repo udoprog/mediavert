@@ -81,41 +81,20 @@ impl Config {
                         path: Link::new(walked)?,
                     });
 
-                    let mut archive_path = walked.parent().unwrap_or(Path::new("")).to_path_buf();
-
-                    if let Some(file_name) = walked.file_stem() {
-                        archive_path.push(file_name);
-                    }
-
-                    kind.enumerate(walked, &mut |path, _| {
-                        let path = RelativePath::new(path);
-                        let mut buf = archive_path.clone();
-
-                        let ok = 'ok: {
-                            for c in path.components() {
-                                match c {
-                                    Component::CurDir => {}
-                                    Component::ParentDir => {
-                                        break 'ok false;
-                                    }
-                                    Component::Normal(s) => {
-                                        buf.push(s);
-                                    }
-                                }
-                            }
-
-                            true
-                        };
-
-                        if ok {
+                    // Entries that could escape the archive are skipped by
+                    // the archive crate.
+                    kind.enumerate(
+                        walked,
+                        &mut |path, _| {
                             sources.push(Source::Archive {
                                 archive: archive_id,
                                 path: path.to_owned(),
                             });
-                        }
 
-                        Ok(())
-                    })?;
+                            Ok(())
+                        },
+                        &mut |_| {},
+                    )?;
                 } else {
                     let file = tasks.db.push_file(Link::new(walked)?);
                     let source = Source::File { file };

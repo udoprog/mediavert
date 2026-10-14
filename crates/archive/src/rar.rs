@@ -10,7 +10,7 @@ type Result<T, E = Error> = core::result::Result<T, E>;
 
 pub(super) fn enumerate(
     archive_path: &Path,
-    sources: &mut dyn FnMut(&RelativePath, ArchiveMetadata) -> Result<()>,
+    sources: &mut dyn FnMut(&str, ArchiveMetadata) -> Result<()>,
 ) -> Result<()> {
     let archive = Archive::new(archive_path);
     let open_archive = archive.open_for_listing().map_err(Kind::UnrarOpen)?;
@@ -26,7 +26,7 @@ pub(super) fn enumerate(
             size: e.unpacked_size,
         };
 
-        sources(RelativePath::new(name), m)?;
+        sources(name, m)?;
     }
 
     Ok(())

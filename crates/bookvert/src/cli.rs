@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Cursor, Write as _};
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use anyhow::{Context, Result, anyhow};
@@ -535,13 +535,31 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
     for (archive_path, archive) in archives {
         let mut pages = Vec::new();
 
-        let result = archive.enumerate(&archive_path, &mut |path, m| {
-            if let Some(ext) = path.extension().and_then(as_ext) {
-                pages.push((path.to_owned(), m, ext));
-            }
+        let mut skipped = Vec::new();
 
-            Ok(())
-        });
+        let result = archive.enumerate(
+            &archive_path,
+            &mut |path, m| {
+                if let Some(ext) = path.extension().and_then(as_ext) {
+                    pages.push((path.to_owned(), m, ext));
+                }
+
+                Ok(())
+            },
+            &mut |name| skipped.push(name.to_owned()),
+        );
+
+        for name in skipped {
+            o.set_color(&warn_col)?;
+            write!(o, "[skipped] ")?;
+            o.reset()?;
+            writeln!(
+                o,
+                "{}: unsafe entry name {}",
+                archive_path.display(),
+                escape(&name)
+            )?;
+        }
 
         if let Err(error) = result {
             o.set_color(&err_col)?;
@@ -749,12 +767,28 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             continue;
         };
 
-        let mut target = opts.out.clone();
-        target.push(format!(
-            "{volume_name} {:0width$}",
-            c.number,
-            width = volume_digits
-        ));
+        let file_name = format!("{volume_name} {:0width$}", c.number, width = volume_digits);
+
+        // The name may contain separators, which places the file in a
+        // subdirectory, but it must never leave --out.
+        if !Path::new(&file_name)
+            .components()
+            .all(|part| matches!(part, Component::Normal(..)))
+        {
+            o.set_color(&err_col)?;
+            write!(o, "[error] ")?;
+            o.reset()?;
+            writeln!(
+                o,
+                "{:03}: refusing to write {} outside of {}",
+                c.number,
+                escape(&file_name),
+                opts.out.display()
+            )?;
+            continue;
+        }
+
+        let mut target = opts.out.join(file_name);
         target.add_extension("cbz");
 
         let color = if opts.dry_run { &warn_col } else { &ok_col };
