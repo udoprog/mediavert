@@ -602,7 +602,16 @@ impl App {
         self.views.push(View::Volumes(VolumesView::default()));
 
         let mut terminal = ratatui::init();
+        let outcome = self.run_loop(&mut terminal, state);
+        ratatui::restore();
+        outcome
+    }
 
+    fn run_loop(
+        &mut self,
+        terminal: &mut ratatui::DefaultTerminal,
+        state: &mut State,
+    ) -> Result<bool> {
         let outcome = loop {
             let Some(view) = self.views.last_mut() else {
                 break false;
@@ -657,7 +666,6 @@ impl App {
             }
         };
 
-        ratatui::restore();
         Ok(outcome)
     }
 }
