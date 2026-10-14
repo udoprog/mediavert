@@ -49,15 +49,7 @@ impl VolumesView {
             }
             Right | Enter | Char('l' | 'o' | ' ') => {
                 if self.index == 0 {
-                    let n = state.picked();
-
-                    if n > 0 {
-                        if n < state.volumes.len() {
-                            return ViewEvent::PushView(View::Confirm(ConfirmView::default()));
-                        }
-
-                        return ViewEvent::Finish;
-                    }
+                    return Self::run(state);
                 } else if self.index == 1 {
                     return ViewEvent::PushView(View::Name(NameView::new(state.name.as_deref())));
                 } else {
@@ -74,7 +66,7 @@ impl VolumesView {
                 return ViewEvent::PopView;
             }
             Char('x') => {
-                return ViewEvent::Finish;
+                return Self::run(state);
             }
             Delete | Backspace | Char('c') if self.index >= 2 => {
                 let category = self.index.saturating_sub(2);
@@ -87,6 +79,26 @@ impl VolumesView {
         }
 
         ViewEvent::None
+    }
+
+    fn run(state: &State) -> ViewEvent {
+        let n = state.picked();
+
+        if n == 0 {
+            return ViewEvent::None;
+        }
+
+        // The output cannot be written without a name, so ask for one
+        // instead of finishing and losing the picks.
+        if state.name.is_none() {
+            return ViewEvent::PushView(View::Name(NameView::new(None)));
+        }
+
+        if n < state.volumes.len() {
+            return ViewEvent::PushView(View::Confirm(ConfirmView::default()));
+        }
+
+        ViewEvent::Finish
     }
 
     fn draw(&mut self, state: &State, frame: &mut Frame) {
