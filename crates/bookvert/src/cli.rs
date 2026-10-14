@@ -1,12 +1,13 @@
 use core::fmt::{self, Write as _};
 use core::iter;
+use core::mem;
 use core::str::FromStr;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs;
-use std::io::{Cursor, Write as _};
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
@@ -1025,78 +1026,47 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             continue;
         }
 
-        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+        let missing;
+        let size;
+        let mut part = None;
 
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Stored)
-            .unix_permissions(0o755);
-
-        w.start_file("ComicInfo.xml", options)?;
-        w.write_all(comic_info.as_bytes())?;
-
-        let mut pages_by_path = book
-            .pages
-            .iter()
-            .enumerate()
-            .map(|(index, p)| (p.path.as_relative_path(), (index, p)))
-            .collect::<BTreeMap<_, _>>();
-
-        // Get the number of page digits needed to fit all pages.
-        let page_digits = book.pages.len().max(1).ilog10() as usize + 1;
-
-        let mut err = None::<anyhow::Error>;
-        let mut contents = Vec::new();
-
-        book.read(&mut |e| {
-            if err.is_some() {
-                return Ok(());
+        if opts.dry_run {
+            let (sink, m) = write_book(CountingSink::default(), &comic_info, book)?;
+            missing = m;
+            size = sink.len;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).with_context(|| {
+                    anyhow!("Failed to create parent directory {}", parent.display())
+                })?;
             }
 
-            let Some(path) = e.path() else {
-                return Ok(());
-            };
-
-            let Some((index, page)) = pages_by_path.remove(path) else {
-                return Ok(());
-            };
-
-            contents.clear();
-            e.read_to_end(&mut contents)?;
-
-            let name = format!("p{index:0width$}.{}", page.ext, width = page_digits);
-
-            if let Err(e) = w.start_file(&name, options) {
-                err = Some(e.into());
-                return Ok(());
-            }
-
-            if let Err(e) = w.write_all(&contents) {
-                err = Some(e.into());
-                return Ok(());
-            }
-
-            Ok(())
-        })?;
-
-        if let Some(e) = err {
-            return Err(e).context("Error while reading book pages");
+            let p = PartFile::create(&target)?;
+            let (w, m) = write_book(BufWriter::new(&p.file), &comic_info, book)
+                .with_context(|| anyhow!("Failed to write file {}", p.path.display()))?;
+            w.into_inner()
+                .map_err(|e| e.into_error())
+                .with_context(|| anyhow!("Failed to write file {}", p.path.display()))?;
+            missing = m;
+            size = p
+                .file
+                .metadata()
+                .with_context(|| p.path.display().to_string())?
+                .len();
+            part = Some(p);
         }
 
-        let missing = !pages_by_path.is_empty();
+        if !missing.is_empty() {
+            for page in missing {
+                o.set_color(&err_col)?;
+                write!(o, "  [missing] ")?;
+                o.reset()?;
+                writeln!(o, "{}", page.path)?;
+            }
 
-        for (_, (_, page)) in pages_by_path {
-            o.set_color(&err_col)?;
-            write!(o, "  [missing] ")?;
-            o.reset()?;
-            writeln!(o, "{}", page.path)?;
-        }
-
-        if missing {
             failed += 1;
             continue;
         }
-
-        let out = w.finish()?.into_inner();
 
         if opts.dry_run {
             o.set_color(&warn_col)?;
@@ -1113,27 +1083,184 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             "{} ({} pages, {} bytes)",
             target.display(),
             book.pages.len(),
-            out.len()
+            size
         )?;
 
-        if opts.dry_run {
-            continue;
+        if let Some(part) = part {
+            part.commit(&target)?;
         }
-
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).with_context(|| {
-                anyhow!("Failed to create parent directory {}", parent.display())
-            })?;
-        }
-
-        fs::write(&target, out)
-            .with_context(|| anyhow!("Failed to write file {}", target.display()))?;
     }
 
     match failed {
         0 => Ok(()),
         1 => Err(anyhow!("1 volume failed")),
         n => Err(anyhow!("{n} volumes failed")),
+    }
+}
+
+/// Write a book as a .cbz archive into `out`, returning the writer and any
+/// pages which were not found in the source.
+fn write_book<'a, W>(out: W, comic_info: &str, book: &'a Book) -> Result<(W, Vec<&'a Page>)>
+where
+    W: Write + Seek,
+{
+    let mut w = ZipWriter::new(out);
+
+    match write_entries(&mut w, comic_info, book) {
+        Ok(missing) => Ok((w.finish()?, missing)),
+        Err(e) => {
+            // Dropping the writer would finalize the archive and print any
+            // failure to stderr, but the partial output is discarded anyway.
+            mem::forget(w);
+            Err(e)
+        }
+    }
+}
+
+fn write_entries<'a, W>(
+    w: &mut ZipWriter<W>,
+    comic_info: &str,
+    book: &'a Book,
+) -> Result<Vec<&'a Page>>
+where
+    W: Write + Seek,
+{
+    let options = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .unix_permissions(0o644);
+
+    w.start_file("ComicInfo.xml", options)?;
+    w.write_all(comic_info.as_bytes())?;
+
+    let mut pages_by_path = book
+        .pages
+        .iter()
+        .enumerate()
+        .map(|(index, p)| (p.path.as_relative_path(), (index, p)))
+        .collect::<BTreeMap<_, _>>();
+
+    // Get the number of page digits needed to fit all pages.
+    let page_digits = book.pages.len().max(1).ilog10() as usize + 1;
+
+    let mut err = None::<anyhow::Error>;
+    let mut contents = Vec::new();
+
+    book.read(&mut |e| {
+        if err.is_some() {
+            return Ok(());
+        }
+
+        let Some(path) = e.path() else {
+            return Ok(());
+        };
+
+        let Some((index, page)) = pages_by_path.remove(path) else {
+            return Ok(());
+        };
+
+        contents.clear();
+        e.read_to_end(&mut contents)?;
+
+        let name = format!("p{index:0width$}.{}", page.ext, width = page_digits);
+
+        if let Err(e) = w.start_file(&name, options) {
+            err = Some(e.into());
+            return Ok(());
+        }
+
+        if let Err(e) = w.write_all(&contents) {
+            err = Some(e.into());
+            return Ok(());
+        }
+
+        Ok(())
+    })?;
+
+    if let Some(e) = err {
+        return Err(e).context("Error while reading book pages");
+    }
+
+    Ok(pages_by_path.into_values().map(|(_, page)| page).collect())
+}
+
+/// A seekable sink which discards its data and only tracks its length.
+#[derive(Default)]
+struct CountingSink {
+    pos: u64,
+    len: u64,
+}
+
+impl Write for CountingSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.pos += buf.len() as u64;
+        self.len = self.len.max(self.pos);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for CountingSink {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let pos = match pos {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.len.checked_add_signed(n),
+            SeekFrom::Current(n) => self.pos.checked_add_signed(n),
+        };
+
+        self.pos = pos.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        Ok(self.pos)
+    }
+}
+
+/// A temporary file next to a target, which is removed unless committed.
+struct PartFile {
+    path: PathBuf,
+    file: File,
+    committed: bool,
+}
+
+impl PartFile {
+    fn create(target: &Path) -> Result<Self> {
+        let mut path = target.to_owned();
+        path.add_extension("part");
+
+        let file = File::create(&path)
+            .with_context(|| anyhow!("Failed to create file {}", path.display()))?;
+
+        Ok(Self {
+            path,
+            file,
+            committed: false,
+        })
+    }
+
+    /// Sync the file and atomically rename it over `target`.
+    fn commit(mut self, target: &Path) -> Result<()> {
+        self.file
+            .sync_all()
+            .with_context(|| anyhow!("Failed to write file {}", self.path.display()))?;
+
+        fs::rename(&self.path, target).with_context(|| {
+            anyhow!(
+                "Failed to rename {} to {}",
+                self.path.display(),
+                target.display()
+            )
+        })?;
+
+        self.committed = true;
+        Ok(())
+    }
+}
+
+impl Drop for PartFile {
+    fn drop(&mut self) {
+        if !self.committed {
+            _ = fs::remove_file(&self.path);
+        }
     }
 }
 
