@@ -769,16 +769,19 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             });
         }
 
-        // If there is only one directory in the archive, then we use the
-        // archive name to determine the book number.
-        let archive_name = if books_by_dir.len() <= 1 {
-            archive_path.file_stem().and_then(OsStr::to_str)
-        } else {
-            None
-        };
+        let archive_name = archive_path.file_stem().and_then(OsStr::to_str);
+        let single = books_by_dir.len() <= 1;
 
         for (dir, mut book) in books_by_dir {
-            if let Some(name) = archive_name.or_else(|| dir.file_name()) {
+            // The only book, or the pages at the archive root, are numbered by
+            // the archive name; other directories by their own name.
+            let name = if single || dir.as_str().is_empty() {
+                archive_name
+            } else {
+                dir.file_name()
+            };
+
+            if let Some(name) = name {
                 (book.number, book.numbers) = volume_number(name);
             }
 

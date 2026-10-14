@@ -33,10 +33,11 @@
 //!
 //! We then group all the books into *volumes*. Each book belongs to one volume,
 //! taken from the folder name of the book (or the archive name, for an archive
-//! holding a single folder): the number after the first volume or chapter
-//! keyword (`vol`, `volume`, `v`, `ch`, `chapter` or `#`, as in `Vol 5`, `v2`
-//! or `#3`), else the last number in the name. A warning names the chosen
-//! number whenever a name contains more than one.
+//! holding a single folder or for pages at the root of an archive): the number
+//! after the first volume or chapter keyword (`vol`, `volume`, `v`, `ch`,
+//! `chapter` or `#`, as in `Vol 5`, `v2` or `#3`), else the last number in the
+//! name. A warning names the chosen number whenever a name contains more than
+//! one.
 //!
 //! So we run bookvert against the `examples` directory above and there are two
 //! folders which will be in volume #1. This then prompts `bookvert` to ask the
