@@ -5,15 +5,27 @@
 //! A tool to perform batch conversion of music.
 //!
 //! Any arguments to the conversion tool will be treated as a directory that
-//! will be recursively scanned for files to convert.
+//! will be recursively scanned for files to convert. Hidden files are skipped,
+//! `.gitignore` and `.ignore` files are not applied, and extensions are matched
+//! regardless of case.
 //!
 //! By default, lossless formats will be converted to mp3 at `320kbps`, and any
-//! lossy files will be hard linked to the target directory, but the exact
-//! behavior can be configured using commandline arguments.
+//! lossy files will be hard linked to the target directory (files from archives
+//! are copied, and `--move` moves files instead), but the exact behavior can be
+//! configured using commandline arguments.
 //!
-//! Unless `--to <dir>` is specified, conversions are performed in-placed, the
-//! source file will not be moved unless `--trash-source` or `--remove-source`
-//! is specified.
+//! Unless `--to <dir>` is specified, conversions are performed in place. The
+//! source file will not be moved unless `--trash-source` is specified, which
+//! moves it to the trash directory (`--trash`, by default `~/trash` or `~/Trash`
+//! if that exists) once all of the tasks reading it have succeeded. Names in the
+//! trash are never overwritten, a clash gives `name (1).ext`, and directories
+//! that trashing leaves empty below a searched path are removed. Sources inside
+//! archives and files moved with `--move` are not trashed.
+//!
+//! Two conversions that would write the same output path are an error, and an
+//! existing destination is left alone unless `--force` is specified. Errors
+//! abort the run unless `--keep-going` is specified, and if any task fails the
+//! exit status is non-zero.
 //!
 //! If any archives are encountered (zip, rar, 7z), they will be extracted
 //! in-memory and treated as-if they are files inside of a folder named the same
@@ -30,6 +42,18 @@
 //!     song2.flac
 //! ```
 //!
+//! With `--meta`, the output path is built from tags instead of the input path:
+//!
+//! ```text
+//! {Artist}/{Album} ({Year})/[{Media} {Disc:02}/]{Artist} - {Album} - {Track:02} - {Title}.{ext}
+//! ```
+//!
+//! The disc directory is only used when the disc total is greater than one. A
+//! file missing any of the year, album, artist, title or track number tags is
+//! reported as an error and skipped, and the run continues anyway with
+//! `--keep-going`. Without `--to` the paths are built inside of the searched
+//! directory.
+//!
 //! <br>
 //!
 //! ## Usage
@@ -38,13 +62,21 @@
 //! `-D` to get an understanding of what it will try to do:
 //!
 //! ```sh
-//! toolkit --dry-run unsorted --to sorted
+//! audiovert --dry-run --to sorted unsorted
 //! ```
 //!
-//! Once this looks good, you can run the command without `--dry-run`.
+//! Once this looks good, you can run the command without `--dry-run`. Pass
+//! `--trash` to choose where trashed files go when using `--trash-source`.
 //!
 //! ```sh
-//! toolkit --to sorted
+//! audiovert --to sorted --trash trash unsorted
+//! ```
+//!
+//! The same is available as `mediavert audio`, and to sort the bundled examples
+//! by their tags, skipping files without the required ones:
+//!
+//! ```sh
+//! mediavert audio --meta -D -k examples/unsorted --to examples/sorted
 //! ```
 
 #![allow(clippy::drain_collect)]

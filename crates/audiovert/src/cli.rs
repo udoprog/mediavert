@@ -37,20 +37,26 @@ pub struct Audiovert {
     /// If set, enables verbose output.
     #[arg(short = 'v', long)]
     verbose: bool,
-    /// Removed files will be moved to this location instead of being
-    /// deleted [default: ~/trash].
+    /// Directory that source files are moved to by `--trash-source`. Existing
+    /// files in it are never overwritten, a clash gives `name (1).ext`
+    /// [default: ~/trash, or ~/Trash if that exists].
     #[arg(long)]
     trash: Option<PathBuf>,
-    /// If set, source files are trashed after successful conversion.
-    /// Directories below a searched path which this leaves empty are removed.
+    /// If set, a source file is moved to the trash once all of the tasks
+    /// reading it have succeeded. Directories below a searched path which this
+    /// leaves empty are removed. Files inside of archives and files moved with
+    /// `--move` are not trashed. A destination which already exists counts as
+    /// success.
     #[arg(short = 'r', long)]
     trash_source: bool,
     /// Conversion pairs to perform, like flac=mp3 which would mean converting
     /// from flac to mp3. This also takes special values like lossless=<format>,
-    /// lossy=<format> or same.
+    /// lossy=<format>.
     ///
     /// The target <format> can also specify an exact format or the special
-    /// keyword same. With this a flexible rules of conversions can be defined.
+    /// keyword same. A bare <format> converts every file to that format, and a
+    /// bare same keeps every file as it is. With this, flexible rules of
+    /// conversions can be defined.
     ///
     /// By default, conversions are performed from lossless formats to mp3, and
     /// to link lossy formats.
@@ -69,13 +75,17 @@ pub struct Audiovert {
     /// Output base directory for converted files.
     #[arg(short = 'o', long)]
     to: Option<PathBuf>,
-    /// If set, uses metadata to determine the output path. This can only makes
-    /// sense when used with `--to`. If all the required metadata are missing,
-    /// the file will be ignored.
+    /// If set, uses metadata to determine the output path. Without `--to` the
+    /// path is built inside of the searched directory. A file missing any of
+    /// the year, album, artist, title or track number tags is reported as an
+    /// error and skipped, or runs anyway with `--keep-going`.
     ///
     /// The output path will be:
     ///
-    /// {Artist} / {Album} ({Year}) / {Artist} - {Track Number} - {Title}.{ext}
+    /// {Artist}/{Album} ({Year})/[{Media} {Disc:02}/]{Artist} - {Album} - {Track:02} - {Title}.{ext}
+    ///
+    /// The disc directory is only used when the disc total is greater than
+    /// one.
     #[arg(long)]
     meta: bool,
     /// If set, dumps metadata for each file processed with `--meta`.
@@ -89,6 +99,7 @@ pub struct Audiovert {
     #[arg(long)]
     meta_dump_error: bool,
     /// If set, moves files instead of creating hard links when transferring.
+    /// Files from archives are always copied.
     #[arg(long)]
     r#move: bool,
     /// Bitrates to use when performing conversions. This has the format
