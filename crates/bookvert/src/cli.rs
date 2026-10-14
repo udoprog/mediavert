@@ -565,7 +565,16 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             o.set_color(&err_col)?;
             write!(o, "[error] ")?;
             o.reset()?;
-            writeln!(o, "{error}")?;
+            write!(o, "{error}")?;
+
+            let mut source = core::error::Error::source(&error);
+
+            while let Some(e) = source {
+                write!(o, ": {e}")?;
+                source = e.source();
+            }
+
+            writeln!(o)?;
             continue;
         }
 

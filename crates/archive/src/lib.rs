@@ -62,11 +62,13 @@ impl Archive {
             }
         };
 
-        match self {
+        let result = match self {
             Self::Rar => self::rar::enumerate(path, &mut filter),
             Self::Zip => self::zip::enumerate(path, &mut filter),
             Self::_7z => self::_7z::enumerate(path, &mut filter),
-        }
+        };
+
+        result.map_err(|e| e.with_path(path))
     }
 
     /// Extract the contents of a file inside the archive.
@@ -75,11 +77,13 @@ impl Archive {
             return Ok(None);
         }
 
-        match self {
+        let result = match self {
             Archive::Rar => self::rar::contents(archive_path, path),
             Archive::Zip => self::zip::contents(archive_path, path),
             Archive::_7z => self::_7z::contents(archive_path, path),
-        }
+        };
+
+        result.map_err(|e| e.with_path(archive_path))
     }
 
     /// Read every entry of the archive.
@@ -104,11 +108,13 @@ impl Archive {
 
         let reader = &mut |e: &mut dyn Entry| reader(&mut SafeEntry(e));
 
-        match self {
+        let result = match self {
             Archive::Rar => self::rar::read(archive_path, reader),
             Archive::Zip => self::zip::read(archive_path, reader),
             Archive::_7z => self::_7z::read(archive_path, reader),
-        }
+        };
+
+        result.map_err(|e| e.with_path(archive_path))
     }
 }
 

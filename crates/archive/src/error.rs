@@ -1,6 +1,7 @@
 use core::fmt;
 
 use std::io;
+use std::path::Path;
 
 #[derive(Debug)]
 #[non_exhaustive]
@@ -17,12 +18,29 @@ impl core::error::Error for ArchiveErr {}
 
 pub struct Error {
     kind: Kind,
+    path: Option<Box<Path>>,
 }
 
 impl Error {
     #[inline]
     pub(super) fn new(kind: Kind) -> Self {
-        Self { kind }
+        Self { kind, path: None }
+    }
+
+    /// The archive the error relates to, if known.
+    #[inline]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Attach the archive path, unless the error already names one.
+    #[inline]
+    pub(super) fn with_path(mut self, path: &Path) -> Self {
+        if self.path.is_none() {
+            self.path = Some(path.into());
+        }
+
+        self
     }
 }
 
@@ -48,6 +66,10 @@ impl core::error::Error for Error {
 impl fmt::Display for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(path) = &self.path {
+            write!(f, "{}: ", path.display())?;
+        }
+
         self.kind.fmt(f)
     }
 }
@@ -55,7 +77,10 @@ impl fmt::Display for Error {
 impl fmt::Debug for Error {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.kind.fmt(f)
+        f.debug_struct("Error")
+            .field("kind", &self.kind)
+            .field("path", &self.path)
+            .finish()
     }
 }
 
