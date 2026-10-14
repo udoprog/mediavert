@@ -395,7 +395,7 @@ impl NameView {
             Char('q') if !editing => {
                 return ViewEvent::PopView;
             }
-            Enter | Char('o') => {
+            Enter | Char('o') if key.code == Enter || !editing => {
                 if self.index == 0 {
                     if editing {
                         let trimmed = self.input.value().trim();
