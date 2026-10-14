@@ -43,6 +43,10 @@ pub(crate) struct Config {
 }
 
 impl Config {
+    fn needs_tags(&self) -> bool {
+        self.meta || self.meta_dump || self.meta_dump_error || self.meta_internal
+    }
+
     /// Populate tasks based on configuration.
     pub(crate) fn populate(&self, tasks: &mut Tasks) -> Result<()> {
         let mut to_formats = BTreeSet::new();
@@ -137,8 +141,25 @@ impl Config {
                     let mut meta = None;
                     let mut meta_errors = Vec::new();
 
-                    let id_parts =
-                        meta::Parts::from_path(&source, &tasks.db, &mut meta_errors, &mut meta)?;
+                    let id_parts = if self.needs_tags() {
+                        match meta::Parts::from_path(
+                            &source,
+                            &tasks.db,
+                            &mut meta_errors,
+                            &mut meta,
+                        ) {
+                            Ok(id_parts) => id_parts,
+                            Err(e) => {
+                                tasks.errors.push(PathError {
+                                    source,
+                                    messages: vec![format!("could not read tags: {e:#}")],
+                                });
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
 
                     if let Some(meta) = meta {
                         tasks.meta.insert(source.clone(), meta);
