@@ -75,7 +75,7 @@ impl Format {
     }
 
     pub(crate) fn from_ext(ext: &str) -> Option<Format> {
-        match ext {
+        match ext.to_ascii_lowercase().as_str() {
             "aac" => Some(Format::Aac),
             "flac" => Some(Format::Flac),
             "mp3" => Some(Format::Mp3),

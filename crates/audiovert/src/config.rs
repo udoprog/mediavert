@@ -115,11 +115,11 @@ impl Config {
                 }
 
                 for source in sources.drain(..) {
-                    let Some(from) = tasks.db.ext(&source)?.and_then(Format::from_ext) else {
-                        tasks.unsupported.push(Unsupported {
-                            source,
-                            ext: ext.to_string(),
-                        });
+                    let source_ext = tasks.db.ext(&source)?;
+
+                    let Some(from) = source_ext.and_then(Format::from_ext) else {
+                        let ext = source_ext.unwrap_or_default().to_owned();
+                        tasks.unsupported.push(Unsupported { source, ext });
 
                         continue;
                     };
