@@ -13,7 +13,7 @@ use std::rc::Rc;
 use anyhow::{Context, Result, anyhow};
 use archive::Archive;
 use clap::Parser;
-use ignore::Walk;
+use ignore::WalkBuilder;
 use language_tags::LanguageTag;
 use regex::Regex;
 use relative_path::{RelativePath, RelativePathBuf};
@@ -590,7 +590,15 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
     let mut archives = Vec::new();
 
     for from_path in &opts.path {
-        for p in Walk::new(from_path) {
+        let walk = WalkBuilder::new(from_path)
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .parents(false)
+            .build();
+
+        for p in walk {
             let entry = p?;
 
             let Some(ty) = entry.file_type() else {
