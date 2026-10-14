@@ -5,14 +5,13 @@ mod rar;
 mod zip;
 
 use core::fmt;
-use core::str::FromStr;
 
 use std::path::Path;
 
 use relative_path::RelativePath;
 
 pub use self::entry::{Entry, ReaderEntry};
-pub use self::error::{ArchiveErr, Error};
+pub use self::error::Error;
 
 type Result<T, E = Error> = core::result::Result<T, E>;
 
@@ -31,14 +30,21 @@ pub enum Archive {
 }
 
 impl Archive {
+    /// Look up an archive type by file extension, ignoring ASCII case.
     #[inline]
     pub fn from_ext(ext: &str) -> Option<Self> {
-        match ext {
-            "zip" | "cbz" => Some(Archive::Zip),
-            "rar" => Some(Archive::Rar),
-            "7z" => Some(Archive::_7z),
-            _ => None,
-        }
+        const EXTS: &[(&str, Archive)] = &[
+            ("zip", Archive::Zip),
+            ("cbz", Archive::Zip),
+            ("rar", Archive::Rar),
+            ("cbr", Archive::Rar),
+            ("7z", Archive::_7z),
+            ("cb7", Archive::_7z),
+        ];
+
+        EXTS.iter()
+            .find(|(e, _)| e.eq_ignore_ascii_case(ext))
+            .map(|&(_, a)| a)
     }
 }
 
@@ -147,23 +153,25 @@ impl fmt::Display for Archive {
     }
 }
 
-impl FromStr for Archive {
-    type Err = ArchiveErr;
-
-    #[inline]
-    fn from_str(s: &str) -> Result<Self, ArchiveErr> {
-        match s {
-            "zip" => Ok(Archive::Zip),
-            "rar" => Ok(Archive::Rar),
-            "7z" => Ok(Archive::_7z),
-            _ => Err(ArchiveErr),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::is_safe;
+    use super::{Archive, is_safe};
+
+    #[test]
+    fn from_ext() {
+        for (ext, a) in [
+            ("zip", Archive::Zip),
+            ("CBZ", Archive::Zip),
+            ("Rar", Archive::Rar),
+            ("cbr", Archive::Rar),
+            ("7Z", Archive::_7z),
+            ("cb7", Archive::_7z),
+        ] {
+            assert_eq!(Archive::from_ext(ext), Some(a), "{ext}");
+        }
+
+        assert_eq!(Archive::from_ext("txt"), None);
+    }
 
     #[test]
     fn safe_names() {

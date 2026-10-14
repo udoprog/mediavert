@@ -3,19 +3,6 @@ use core::fmt;
 use std::io;
 use std::path::Path;
 
-#[derive(Debug)]
-#[non_exhaustive]
-pub struct ArchiveErr;
-
-impl fmt::Display for ArchiveErr {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unsupported archive format")
-    }
-}
-
-impl core::error::Error for ArchiveErr {}
-
 pub struct Error {
     kind: Kind,
     path: Option<Box<Path>>,
