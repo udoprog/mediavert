@@ -958,6 +958,8 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         opts.volume_digits
     };
 
+    let mut failed = 0usize;
+
     for c in &state.volumes {
         let Some(book) = c.selected() else {
             continue;
@@ -981,6 +983,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
                 escape(&file_name),
                 opts.out.display()
             )?;
+            failed += 1;
             continue;
         }
 
@@ -1045,6 +1048,10 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         let mut contents = Vec::new();
 
         book.read(&mut |e| {
+            if err.is_some() {
+                return Ok(());
+            }
+
             let Some(path) = e.path() else {
                 return Ok(());
             };
@@ -1075,14 +1082,18 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             return Err(e).context("Error while reading book pages");
         }
 
-        let mut error = false;
+        let missing = !pages_by_path.is_empty();
 
         for (_, (_, page)) in pages_by_path {
             o.set_color(&err_col)?;
             write!(o, "  [missing] ")?;
             o.reset()?;
             writeln!(o, "{}", page.path)?;
-            error = true;
+        }
+
+        if missing {
+            failed += 1;
+            continue;
         }
 
         let out = w.finish()?.into_inner();
@@ -1105,7 +1116,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             out.len()
         )?;
 
-        if opts.dry_run || error {
+        if opts.dry_run {
             continue;
         }
 
@@ -1119,7 +1130,11 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             .with_context(|| anyhow!("Failed to write file {}", target.display()))?;
     }
 
-    Ok(())
+    match failed {
+        0 => Ok(()),
+        1 => Err(anyhow!("1 volume failed")),
+        n => Err(anyhow!("{n} volumes failed")),
+    }
 }
 
 /// Extracts all numbers from the input string as an iterator.
