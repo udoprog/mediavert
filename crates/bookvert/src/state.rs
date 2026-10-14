@@ -124,10 +124,8 @@ impl Book {
 
                 Ok(())
             }
-            BookSourceType::Archive(archive) => match archive.read(&self.source.path, r) {
-                Ok(()) => Ok(()),
-                Err(e) => Err(e).context(self.source.path.display().to_string()),
-            },
+            // Archive errors already name the archive.
+            BookSourceType::Archive(archive) => Ok(archive.read(&self.source.path, r)?),
         }
     }
 }
