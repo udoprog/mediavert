@@ -1,3 +1,4 @@
+use core::cell::RefCell;
 use core::fmt;
 
 use std::collections::hash_map::Entry;
@@ -425,15 +426,52 @@ pub(crate) struct SourceArchive {
 impl SourceArchive {
     /// Get the contents of a file inside the archive.
     pub(crate) fn contents(&self, path: &RelativePath) -> Result<Vec<u8>> {
-        if let Some(contents) = self.kind.contents(&self.path, path)? {
-            return Ok(contents);
+        match self.kind.contents(&self.path, path)? {
+            Some(contents) => Ok(contents),
+            None => Err(self.not_found(path)),
         }
-
-        Err(anyhow!(
-            "not found in archive: {}: {path}",
-            self.path.display()
-        ))
     }
+
+    /// Decode every entry with a supported audio extension in one pass.
+    fn read_audio(&self) -> Result<HashMap<RelativePathBuf, Vec<u8>>> {
+        let mut entries = HashMap::new();
+
+        self.kind.read(&self.path, &mut |e| {
+            let Some(path) = e.path() else {
+                return Ok(());
+            };
+
+            // The first entry of a duplicated name wins, as with `contents`.
+            if path.extension().and_then(Format::from_ext).is_none() || entries.contains_key(path) {
+                return Ok(());
+            }
+
+            let path = path.to_owned();
+            let mut contents = Vec::new();
+            e.read_to_end(&mut contents)?;
+            entries.insert(path, contents);
+            Ok(())
+        })?;
+
+        Ok(entries)
+    }
+
+    fn not_found(&self, path: &RelativePath) -> anyhow::Error {
+        anyhow!("not found in archive: {}: {path}", self.path.display())
+    }
+}
+
+/// Decoded audio entries of the most recently read 7z or rar archive.
+///
+/// These formats can only be read sequentially, and solid 7z blocks decode
+/// from their start, so reading entries one at a time is quadratic. Sources of
+/// one archive are scanned and processed together, so holding a single archive
+/// bounds memory without decoding it more than once per pass.
+struct ArchiveCache {
+    archive: ArchiveId,
+    /// `None` if decoding the whole archive failed, in which case entries are
+    /// read one at a time so that each reports its own error.
+    entries: Option<HashMap<RelativePathBuf, Vec<u8>>>,
 }
 
 /// Unique and internal identifier for a source file.
@@ -462,6 +500,7 @@ impl fmt::Display for ArchiveId {
 pub(crate) struct Db {
     archives: Vec<SourceArchive>,
     files: Vec<Link>,
+    cache: RefCell<Option<ArchiveCache>>,
 }
 
 impl Db {
@@ -470,6 +509,7 @@ impl Db {
         Db {
             archives: Vec::new(),
             files: Vec::new(),
+            cache: RefCell::new(None),
         }
     }
 
@@ -510,16 +550,32 @@ impl Db {
     }
 
     /// Get the contents of the source file.
-    pub(crate) fn archive_contents(
-        &self,
-        archive: ArchiveId,
-        path: &RelativePath,
-    ) -> Result<Vec<u8>> {
-        let Some(archive) = self.archives.get(archive.0) else {
-            anyhow::bail!("invalid archive id: {archive}");
-        };
+    pub(crate) fn archive_contents(&self, id: ArchiveId, path: &RelativePath) -> Result<Vec<u8>> {
+        let archive = self.archive(id)?;
 
-        archive.contents(path)
+        if archive.kind == Archive::Zip {
+            return archive.contents(path);
+        }
+
+        let mut cache = self.cache.borrow_mut();
+
+        if cache.as_ref().is_none_or(|c| c.archive != id) {
+            // Release the previous archive before decoding the next one.
+            *cache = None;
+
+            *cache = Some(ArchiveCache {
+                archive: id,
+                entries: archive.read_audio().ok(),
+            });
+        }
+
+        match cache.as_ref().and_then(|c| c.entries.as_ref()) {
+            Some(entries) => match entries.get(path) {
+                Some(contents) => Ok(contents.clone()),
+                None => Err(archive.not_found(path)),
+            },
+            None => archive.contents(path),
+        }
     }
 
     /// Append the relative source path to the given path.
