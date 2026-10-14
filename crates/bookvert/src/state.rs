@@ -86,8 +86,10 @@ pub struct Book {
     pub name: String,
     /// The pages in the book.
     pub pages: Vec<Page>,
-    /// The series numbers associated with the book.
-    pub numbers: BTreeSet<u32>,
+    /// The volume the book belongs to.
+    pub number: Option<u32>,
+    /// Every number in the name the volume was taken from.
+    pub numbers: Vec<u32>,
 }
 
 impl Book {

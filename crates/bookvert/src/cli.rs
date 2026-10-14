@@ -1,10 +1,9 @@
 use core::fmt::{self, Write as _};
-use core::iter;
 use core::mem;
 use core::str::FromStr;
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
@@ -670,14 +669,19 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             dir: dir.to_owned(),
         };
 
-        let book = books.entry(location).or_insert_with(|| Book {
-            source: BookSource {
-                path: dir.to_owned(),
-                kind: BookSourceType::Directory,
-            },
-            name: suffix.to_string(),
-            pages: Vec::new(),
-            numbers: numbers(dir_name).collect(),
+        let book = books.entry(location).or_insert_with(|| {
+            let (number, numbers) = volume_number(dir_name);
+
+            Book {
+                source: BookSource {
+                    path: dir.to_owned(),
+                    kind: BookSourceType::Directory,
+                },
+                name: suffix.to_string(),
+                pages: Vec::new(),
+                number,
+                numbers,
+            }
         });
 
         let metadata = match fs::metadata(from) {
@@ -754,7 +758,8 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
                 },
                 name: dir.to_string(),
                 pages: Vec::new(),
-                numbers: BTreeSet::new(),
+                number: None,
+                numbers: Vec::new(),
             });
 
             book.pages.push(Page {
@@ -774,7 +779,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
 
         for (dir, mut book) in books_by_dir {
             if let Some(name) = archive_name.or_else(|| dir.file_name()) {
-                book.numbers = numbers(name).collect();
+                (book.number, book.numbers) = volume_number(name);
             }
 
             let location = BookLocation::Archive {
@@ -791,20 +796,40 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
     let mut e = e.lock();
 
     for (location, book) in books {
-        if book.numbers.is_empty() {
+        let write_location = |e: &mut dyn WriteColor| -> io::Result<()> {
+            match &location {
+                BookLocation::Directory { dir } => write!(e, "{}", dir.display()),
+                BookLocation::Archive { path, dir, .. } if dir.as_str().is_empty() => {
+                    write!(e, "{}", path.display())
+                }
+                BookLocation::Archive { path, dir, .. } => write!(e, "{}/{dir}", path.display()),
+            }
+        };
+
+        if book.number.is_none() {
             e.set_color(&warn_col)?;
             write!(e, "[skipped] ")?;
             e.reset()?;
+            write_location(&mut e)?;
+            writeln!(e, ": no volume number")?;
+        }
 
-            match &location {
-                BookLocation::Directory { dir } => write!(e, "{}", dir.display())?,
-                BookLocation::Archive { path, dir, .. } if dir.as_str().is_empty() => {
-                    write!(e, "{}", path.display())?
+        if let (Some(number), [_, _, ..]) = (book.number, &book.numbers[..]) {
+            e.set_color(&warn_col)?;
+            write!(e, "[warning] ")?;
+            e.reset()?;
+            write_location(&mut e)?;
+            write!(e, ": several numbers in name (")?;
+
+            for (i, n) in book.numbers.iter().enumerate() {
+                if i > 0 {
+                    write!(e, ", ")?;
                 }
-                BookLocation::Archive { path, dir, .. } => write!(e, "{}/{dir}", path.display())?,
+
+                write!(e, "{n}")?;
             }
 
-            writeln!(e, ": no volume number")?;
+            writeln!(e, "), using volume {number}")?;
         }
 
         let book = Rc::new(book);
@@ -814,8 +839,8 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             state.names.insert(book.name.clone());
         }
 
-        for &n in &book.numbers {
-            by_number.entry(n).or_default().push(book.clone());
+        if let Some(number) = book.number {
+            by_number.entry(number).or_default().push(book);
         }
     }
 
@@ -1264,27 +1289,56 @@ impl Drop for PartFile {
     }
 }
 
-/// Extracts all numbers from the input string as an iterator.
-fn numbers(mut input: &str) -> impl Iterator<Item = u32> {
-    iter::from_fn(move || {
-        loop {
-            let n = input.find(char::is_alphanumeric)?;
-            input = input.get(n..)?;
+/// Words which introduce a volume number, compared case-insensitively. They
+/// match as a whole word ("Vol 5", "Vol. 5") or as a prefix of the number
+/// ("Vol5", "v2"). `#` is handled separately since it is not alphanumeric.
+const VOLUME_KEYWORDS: &[&str] = &["vol", "volume", "v", "ch", "chapter"];
 
-            let end = input
-                .find(|c: char| !c.is_alphanumeric())
-                .unwrap_or(input.len());
+/// Determines the volume number of a book from its name.
+///
+/// This is the number following the first volume keyword, else the last number
+/// in the name. Returns the chosen number and every number in the name.
+fn volume_number(input: &str) -> (Option<u32>, Vec<u32>) {
+    let mut numbers = Vec::new();
+    let mut keyword = None;
+    // Whether the previous token was a bare keyword or `#`.
+    let mut after_keyword = false;
+    let mut rest = input;
 
-            let head;
-            (head, input) = input.split_at_checked(end)?;
+    while let Some(n) = rest.find(|c: char| c.is_alphanumeric() || c == '#') {
+        rest = &rest[n..];
 
-            let head = head.trim_matches(|c: char| !c.is_numeric());
-
-            if let Ok(number) = head.parse() {
-                return Some(number);
-            }
+        if let Some(r) = rest.strip_prefix('#') {
+            rest = r;
+            after_keyword = true;
+            continue;
         }
-    })
+
+        let end = rest
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(rest.len());
+
+        let token;
+        (token, rest) = rest.split_at(end);
+
+        let prefix = token.trim_end_matches(|c: char| c.is_numeric());
+        let is_keyword = |word: &str| VOLUME_KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k));
+
+        let Ok(number) = token.trim_matches(|c: char| !c.is_numeric()).parse() else {
+            after_keyword = is_keyword(token);
+            continue;
+        };
+
+        numbers.push(number);
+
+        if keyword.is_none() && (after_keyword || (prefix != token && is_keyword(prefix))) {
+            keyword = Some(number);
+        }
+
+        after_keyword = false;
+    }
+
+    (keyword.or(numbers.last().copied()), numbers)
 }
 
 /// Generates ComicInfo.xml content if any metadata options are provided.

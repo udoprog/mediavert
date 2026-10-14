@@ -34,8 +34,12 @@ lexically sorted image files and you run bookvert against it. Like this:
 > cargo run -p bookvert -- --dry-run --out /tmp/out "examples/That time I sorted books"
 > ```
 
-We then group all the books into *volumes*. A volume is determined by all
-numerical components in the folder name of the book.
+We then group all the books into *volumes*. Each book belongs to one volume,
+taken from the folder name of the book (or the archive name, for an archive
+holding a single folder): the number after the first volume or chapter keyword
+(`vol`, `volume`, `v`, `ch`, `chapter` or `#`, as in `Vol 5`, `v2` or `#3`),
+else the last number in the name. A warning names the chosen number whenever a
+name contains more than one.
 
 So we run bookvert against the `examples` directory above and there are two
 folders which will be in volume #1. This then prompts `bookvert` to ask the
