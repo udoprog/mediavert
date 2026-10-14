@@ -8,9 +8,9 @@
 A tool to perform batch conversion of media.
 
 This combines several tools as subcommands:
-* [`bookvert`] ([git][bookvert-git]) - `convert books` which is a tool to convert
-  directories of images into `.cbz` books.
-* [`audiovert`] ([git][audiovert-git]) - `convert music` which is a tool to convert
+* [`bookvert`] ([git][bookvert-git]) - `mediavert books` which is a tool to convert
+  directories or archives (zip, cbz, rar, 7z) of images into `.cbz` books.
+* [`audiovert`] ([git][audiovert-git]) - `mediavert audio` which is a tool to convert
   tagged or untagged music from one format and directory structure to
   another.
 
@@ -18,10 +18,12 @@ This combines several tools as subcommands:
 
 ## Examples
 
-You can run the included example like this:
+You can run the included example like this. The `unsorted` directory holds one
+album both as a directory and as an archive, so `--keep-going` reports the
+duplicate as a collision and converts the rest:
 
 ```sh
-cargo run --release -- audio --meta -D examples/unsorted --to examples/sorted
+cargo run --release -- audio --meta -D -k examples/unsorted --to examples/sorted
 ```
 
 [`bookvert`]: https://crates.io/crates/bookvert
