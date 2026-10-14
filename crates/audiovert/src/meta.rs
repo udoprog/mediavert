@@ -252,7 +252,53 @@ fn push_sanitized(path: &mut PathBuf, s: &str) {
     path.push(sanitize(s).as_ref());
 }
 
+/// Longest path component produced, in bytes. NAME_MAX is 255 on common
+/// filesystems; the rest leaves room for the output and partial extensions
+/// added to the file name.
+const MAX_COMPONENT_LEN: usize = 255 - 32;
+
+/// Sanitize a tag-derived string into a single, normal path component.
 fn sanitize(s: &str) -> Cow<'_, str> {
+    let mut s = sanitize_chars(s);
+
+    if s.chars().any(char::is_control) {
+        s = Cow::Owned(
+            s.chars()
+                .filter_map(|c| match c {
+                    c if c.is_control() && c.is_whitespace() => Some(' '),
+                    c if c.is_control() => None,
+                    c => Some(c),
+                })
+                .collect(),
+        );
+    }
+
+    if s.len() > MAX_COMPONENT_LEN {
+        let mut end = MAX_COMPONENT_LEN;
+
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+
+        s = Cow::Owned(s[..end].to_owned());
+    }
+
+    let trimmed = s.trim_end();
+
+    if trimmed.len() != s.len() {
+        s = Cow::Owned(trimmed.to_owned());
+    }
+
+    // Would otherwise be dropped or become a parent directory by
+    // `PathBuf::push`.
+    if matches!(s.as_ref(), "" | "." | "..") {
+        return Cow::Borrowed("_");
+    }
+
+    s
+}
+
+fn sanitize_chars(s: &str) -> Cow<'_, str> {
     let mut out = String::new();
 
     let rest = 'normalize: {
@@ -424,5 +470,76 @@ fn repr_tag_type(ty: TagType) -> &'static str {
         TagType::RiffInfo => "RIFF INFO",
         TagType::AiffText => "AIFF TEXT",
         _ => "Unknown",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Component, PathBuf};
+
+    use super::{MAX_COMPONENT_LEN, push_sanitized, sanitize};
+
+    #[test]
+    fn unchanged() {
+        assert_eq!(sanitize("Nine Inch Nails"), "Nine Inch Nails");
+        assert_eq!(sanitize("R.E.M."), "R.E.M.");
+        assert_eq!(sanitize(".hack"), ".hack");
+        assert_eq!(sanitize("Ghosts I–IV (2008)"), "Ghosts I–IV (2008)");
+    }
+
+    #[test]
+    fn special_characters() {
+        assert_eq!(sanitize("AC/DC"), "AC+DC");
+        assert_eq!(sanitize("Title: Subtitle"), "Title - Subtitle");
+        assert_eq!(sanitize("a:b"), "a-b");
+        assert_eq!(sanitize("What?  Why*"), "What Why-");
+    }
+
+    #[test]
+    fn dot_components() {
+        assert_eq!(sanitize(""), "_");
+        assert_eq!(sanitize("."), "_");
+        assert_eq!(sanitize(".."), "_");
+        assert_eq!(sanitize(".. "), "_");
+        assert_eq!(sanitize("/"), "+");
+        assert_eq!(sanitize("?"), "_");
+        assert_eq!(sanitize("\0"), "_");
+
+        let mut path = PathBuf::from("out");
+
+        for s in ["..", ".", "", "..\t", "\0"] {
+            push_sanitized(&mut path, s);
+        }
+
+        assert!(path.components().all(|c| matches!(c, Component::Normal(_))));
+        assert_eq!(path, PathBuf::from("out/_/_/_/_/_"));
+    }
+
+    #[test]
+    fn control_characters() {
+        assert_eq!(sanitize("a\0b"), "ab");
+        assert_eq!(sanitize("a\tb\nc"), "a b c");
+        assert_eq!(sanitize("a\u{1b}[31mb"), "a[31mb");
+    }
+
+    #[test]
+    fn trailing_whitespace() {
+        assert_eq!(sanitize("Artist "), "Artist");
+        assert_eq!(sanitize("Artist\t"), "Artist");
+    }
+
+    #[test]
+    fn truncation() {
+        let long = "x".repeat(300);
+        assert_eq!(sanitize(&long).len(), MAX_COMPONENT_LEN);
+
+        // Multi-byte characters are cut on a character boundary.
+        let long = "ö".repeat(200);
+        let out = sanitize(&long);
+        assert!(out.len() <= MAX_COMPONENT_LEN);
+        assert!(out.chars().all(|c| c == 'ö'));
+
+        let long = format!("{}  y", "x".repeat(MAX_COMPONENT_LEN - 1));
+        assert_eq!(sanitize(&long), "x".repeat(MAX_COMPONENT_LEN - 1));
     }
 }

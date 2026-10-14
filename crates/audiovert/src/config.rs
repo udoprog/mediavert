@@ -217,6 +217,31 @@ impl Config {
                             }
                         };
 
+                        let base = match (&self.to_dir, &meta_parts) {
+                            (Some(to_dir), _) => Some(to_dir.as_path()),
+                            (None, Some(_)) => Some(dir),
+                            (None, None) => None,
+                        };
+
+                        if let Some(base) = base
+                            && !is_under(&to_path, base)
+                        {
+                            tasks.errors.push(PathError {
+                                source: source.clone(),
+                                messages: vec![format!(
+                                    "output {} is outside of {}",
+                                    shell::path(&to_path),
+                                    shell::path(base)
+                                )],
+                            });
+
+                            if let Source::File { file } = source {
+                                tasks.keep_files.insert(file);
+                            }
+
+                            continue;
+                        }
+
                         if tasks.db.as_file(&source)?.is_some_and(|p| p == to_path) {
                             continue;
                         }
@@ -339,6 +364,15 @@ impl Config {
             Ok(true)
         }
     }
+}
+
+/// Test that `path` lexically stays under `base`.
+fn is_under(path: &Path, base: &Path) -> bool {
+    path.strip_prefix(base).is_ok_and(|rest| {
+        let mut components = rest.components().peekable();
+        components.peek().is_some()
+            && components.all(|c| matches!(c, std::path::Component::Normal(_)))
+    })
 }
 
 /// Normalise a path that might not exist yet, by canonicalising its deepest
@@ -655,4 +689,21 @@ pub(crate) enum Source {
         /// Path inside the archive.
         path: RelativePathBuf,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::is_under;
+
+    #[test]
+    fn under_base() {
+        assert!(is_under(Path::new("out/a/b.mp3"), Path::new("out")));
+        assert!(is_under(Path::new("/x/out/a"), Path::new("/x/out/")));
+        assert!(!is_under(Path::new("out/../a.mp3"), Path::new("out")));
+        assert!(!is_under(Path::new("out/a/../../b"), Path::new("out")));
+        assert!(!is_under(Path::new("other/a.mp3"), Path::new("out")));
+        assert!(!is_under(Path::new("out"), Path::new("out")));
+    }
 }
