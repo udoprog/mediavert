@@ -71,7 +71,15 @@ impl Config {
                 walk_path
             };
 
-            for f in ignore::Walk::new(walk_path) {
+            let walk = ignore::WalkBuilder::new(walk_path)
+                .ignore(false)
+                .git_ignore(false)
+                .git_global(false)
+                .git_exclude(false)
+                .parents(false)
+                .build();
+
+            for f in walk {
                 let entry = f?;
 
                 let walked = entry.path();
