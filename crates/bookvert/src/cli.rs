@@ -118,7 +118,7 @@ pub struct Bookvert {
     /// Summary/description for ComicInfo.xml metadata.
     #[arg(long)]
     summary: Option<String>,
-    /// The number of digits in the volume number to use. If set to 0, the width will be determined by the number of volumes.
+    /// The number of digits in the volume number to use. If set to 0, the width fits the largest volume number.
     #[arg(long, default_value_t = 3)]
     volume_digits: usize,
     /// Directories to convert.
@@ -766,7 +766,8 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
     let volume_name = state.name.context("No name specified for volume")?;
 
     let volume_digits = if opts.volume_digits == 0 {
-        usize::try_from(state.volumes.len().ilog10() + 1).unwrap_or(3)
+        let max = state.volumes.iter().map(|v| v.number).max().unwrap_or(0);
+        max.checked_ilog10().map_or(1, |n| n as usize + 1)
     } else {
         opts.volume_digits
     };
@@ -805,7 +806,13 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         write!(o, "[from]")?;
         o.reset()?;
 
-        writeln!(o, " {:03}: {}", c.number, book.source.path.display())?;
+        writeln!(
+            o,
+            " {:0width$}: {}",
+            c.number,
+            book.source.path.display(),
+            width = volume_digits
+        )?;
 
         let comic_info =
             config_info(opts, &volume_name, c, book).context("ComicInfo.xml generation")?;
