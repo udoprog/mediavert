@@ -4,8 +4,8 @@ use std::collections::HashSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 use anyhow::{self, Context, Result, bail};
@@ -538,19 +538,34 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
     }
 
     let mut check_empty = Vec::new();
+    let mut taken = HashSet::new();
 
     // Move files to trash.
     for Trash { what, path, name } in tasks.to_trash.drain(..) {
-        let trash_path = MaybeLink::new(config.trash.join(&name));
+        let mut index = 0;
+        let mut trash_path = free_trash_path(&config.trash, &name, &mut index, &taken);
 
         info!(o, "Trashing {what}");
         let mut o = o.indent(1);
         o.link("from", &path)?;
-        o.link("to", &trash_path)?;
 
-        if !config.dry_run
-            && let Err(e) = fs::rename(&path, &trash_path)
-        {
+        let result = if config.dry_run {
+            Ok(())
+        } else {
+            move_to_trash(
+                &path,
+                &config.trash,
+                &name,
+                &mut index,
+                &taken,
+                &mut trash_path,
+            )
+        };
+
+        o.link("to", &MaybeLink::new(trash_path.clone()))?;
+        taken.insert(trash_path);
+
+        if let Err(e) = result {
             error!(o, "{e}");
 
             if let Some(path) = path.parent() {
@@ -581,6 +596,72 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Moves `from` into the trash without ever replacing an existing file, by
+/// hard-linking it to the first free name and then removing the source.
+fn move_to_trash(
+    from: &Path,
+    trash: &Path,
+    name: &OsStr,
+    index: &mut u32,
+    taken: &HashSet<PathBuf>,
+    to: &mut PathBuf,
+) -> Result<()> {
+    loop {
+        match fs::hard_link(from, &*to) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                *to = free_trash_path(trash, name, index, taken);
+            }
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                bail!(
+                    "{e}: the trash directory must be on the same filesystem as the source, leaving source in place"
+                );
+            }
+            Err(e) => bail!("{e}: leaving source in place"),
+        }
+    }
+
+    if let Err(e) = fs::remove_file(from) {
+        let _ = fs::remove_file(&*to);
+        bail!("{e}: failed to remove source, leaving it in place");
+    }
+
+    Ok(())
+}
+
+/// Returns the first `name`, `stem (N).ext`, ... in `trash` starting from
+/// `index` which neither exists nor is taken by an earlier entry this run.
+fn free_trash_path(
+    trash: &Path,
+    name: &OsStr,
+    index: &mut u32,
+    taken: &HashSet<PathBuf>,
+) -> PathBuf {
+    let name = Path::new(name);
+
+    loop {
+        let candidate = if *index == 0 {
+            trash.join(name)
+        } else {
+            let mut file_name = name.file_stem().unwrap_or(name.as_os_str()).to_owned();
+            file_name.push(format!(" ({index})"));
+
+            if let Some(ext) = name.extension() {
+                file_name.push(".");
+                file_name.push(ext);
+            }
+
+            trash.join(file_name)
+        };
+
+        *index += 1;
+
+        if !taken.contains(&candidate) && fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
 }
 
 fn is_empty_dir(path: &PathBuf) -> bool {
