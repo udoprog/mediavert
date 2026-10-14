@@ -31,23 +31,23 @@ lexically sorted image files and you run bookvert against it. Like this:
 > and can be run like this:
 >
 > ```sh
-> cargo run --example examples
+> cargo run -p bookvert -- --dry-run --out /tmp/out "examples/That time I sorted books"
 > ```
 
-We then group all the books into *volumes*. A volume is determine by all
+We then group all the books into *volumes*. A volume is determined by all
 numerical components in the folder name of the book.
 
 So we run bookvert against the `examples` directory above and there are two
 folders which will be in volume #1. This then prompts `bookvert` to ask the
 user to select which one to use:
 
-![volumes](https://raw.githubusercontent.com/udoprog/bookvert/main/doc/showcase.png)
+![volumes](https://raw.githubusercontent.com/udoprog/mediavert/main/doc/showcase.png)
 ![select a
-book](https://raw.githubusercontent.com/udoprog/bookvert/main/doc/showcase2.png)
+book](https://raw.githubusercontent.com/udoprog/mediavert/main/doc/showcase2.png)
 
 Once you are done, if you set the name to `That time I sorted books` and you
 select which directory to use for Chapter 1, bookvert will create `That time
-I sorted books1.cbz` and `That time I sorted books2.cbz` in the specified
+I sorted books 001.cbz` and `That time I sorted books 002.cbz` in the specified
 output directory.
 
 <br>
@@ -85,4 +85,4 @@ Examples:
 - `-p fix` or `-p /fix/` picks the first book whose title contains `fix`.
 - `-p /fix/=last` picks the last book whose title contains `fix`.
 
-[examples]: https://github.com/udoprog/bookvert/tree/main/examples
+[examples]: https://github.com/udoprog/mediavert/tree/main/examples
