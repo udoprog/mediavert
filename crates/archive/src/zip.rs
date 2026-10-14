@@ -40,7 +40,7 @@ pub(super) fn contents(archive_path: &Path, path: &RelativePath) -> Result<Optio
             continue;
         }
 
-        let mut contents = Vec::with_capacity(file.size() as usize);
+        let mut contents = Vec::new();
         file.read_to_end(&mut contents)
             .map_err(Kind::ReadContents)?;
         return Ok(Some(contents));
@@ -63,7 +63,6 @@ pub(super) fn read(
         }
 
         fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<()> {
-            out.reserve(self.file.size() as usize);
             self.file.read_to_end(out).map_err(Kind::ReadContents)?;
             Ok(())
         }
