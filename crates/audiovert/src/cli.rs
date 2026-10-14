@@ -1,6 +1,6 @@
 use core::cell::Cell;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -42,6 +42,7 @@ pub struct Audiovert {
     #[arg(long)]
     trash: Option<PathBuf>,
     /// If set, source files are trashed after successful conversion.
+    /// Directories below a searched path which this leaves empty are removed.
     #[arg(short = 'r', long)]
     trash_source: bool,
     /// Conversion pairs to perform, like flac=mp3 which would mean converting
@@ -569,7 +570,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
 
     let trash_total = tasks.to_trash.len();
     let mut trash_failed = 0usize;
-    let mut check_empty = Vec::new();
+    let mut trashed = HashSet::new();
     let mut taken = HashSet::new();
 
     // Move files to trash.
@@ -597,36 +598,18 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
         o.link("to", &MaybeLink::new(trash_path.clone()))?;
         taken.insert(trash_path);
 
-        if let Err(e) = result {
-            error!(o, "{e}");
-            trash_failed += 1;
-
-            if let Some(path) = path.parent() {
-                check_empty.push(path.to_path_buf());
+        match result {
+            Ok(()) => {
+                trashed.insert(path.to_path_buf());
             }
-        }
-    }
-
-    // Recursively check for empty directories and remove them.
-    for mut path in check_empty {
-        if !is_empty_dir(&path) {
-            continue;
-        }
-
-        info!(o, "removing empty directory:");
-        let mut o = o.indent(1);
-        blank!(o, "path: {}", shell::path(&path));
-
-        if !config.dry_run {
-            if let Err(e) = fs::remove_dir(&path) {
+            Err(e) => {
                 error!(o, "{e}");
+                trash_failed += 1;
             }
-
-            path.pop();
-        } else {
-            continue;
         }
     }
+
+    remove_empty_dirs(o, config, trashed)?;
 
     let mut failures = Vec::new();
 
@@ -713,12 +696,90 @@ fn free_trash_path(
     }
 }
 
-fn is_empty_dir(path: &PathBuf) -> bool {
-    let Ok(mut entries) = fs::read_dir(path) else {
+/// Removes directories left empty by trashing `gone`, deepest first. Only
+/// directories strictly below the searched path a file was found under are
+/// considered, so searched paths and anything above them are never removed.
+///
+/// In a dry run `gone` still exists on disk, so a directory counts as empty
+/// when everything in it is planned to go.
+fn remove_empty_dirs(o: &mut Out<'_>, config: &Config, mut gone: HashSet<PathBuf>) -> Result<()> {
+    let roots = config
+        .paths
+        .iter()
+        .filter(|p| p.is_dir())
+        .collect::<Vec<_>>();
+
+    // Keyed by depth so that children are visited before their parents.
+    let mut candidates = BTreeMap::<usize, HashSet<PathBuf>>::new();
+
+    for file in &gone {
+        // The deepest searched path containing the file, so that a path
+        // argument nested in another one is never removed.
+        let Some(root) = roots
+            .iter()
+            .filter(|root| file.starts_with(root))
+            .max_by_key(|root| root.components().count())
+        else {
+            continue;
+        };
+
+        let mut dir = file.as_path();
+
+        while let Some(parent) = dir.parent() {
+            dir = parent;
+
+            if !dir.starts_with(root) || dir.components().count() <= root.components().count() {
+                break;
+            }
+
+            candidates
+                .entry(dir.components().count())
+                .or_default()
+                .insert(dir.to_path_buf());
+        }
+    }
+
+    for (_, dirs) in candidates.into_iter().rev() {
+        for dir in dirs {
+            if roots.iter().any(|root| dir == **root) || !is_empty_dir(&dir, &gone) {
+                continue;
+            }
+
+            info!(o, "Removing empty directory");
+            let mut o = o.indent(1);
+            blank!(o, "path: {}", shell::path(&dir));
+
+            if !config.dry_run
+                && let Err(e) = fs::remove_dir(&dir)
+            {
+                error!(o, "{e}");
+                continue;
+            }
+
+            gone.insert(dir);
+        }
+    }
+
+    Ok(())
+}
+
+/// Tests if `path` is a directory with nothing in it other than `gone`.
+fn is_empty_dir(path: &Path, gone: &HashSet<PathBuf>) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
         return false;
     };
 
-    entries.next().is_none()
+    for e in entries {
+        let Ok(e) = e else {
+            return false;
+        };
+
+        if !gone.contains(&e.path()) {
+            return false;
+        }
+    }
+
+    true
 }
 
 fn write_source_to_stdin(
