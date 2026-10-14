@@ -627,7 +627,26 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         }
     }
 
-    for (_, book) in books {
+    let e = StandardStream::stderr(termcolor::ColorChoice::Auto);
+    let mut e = e.lock();
+
+    for (location, book) in books {
+        if book.numbers.is_empty() {
+            e.set_color(&warn_col)?;
+            write!(e, "[skipped] ")?;
+            e.reset()?;
+
+            match &location {
+                BookLocation::Directory { dir } => write!(e, "{}", dir.display())?,
+                BookLocation::Archive { path, dir, .. } if dir.as_str().is_empty() => {
+                    write!(e, "{}", path.display())?
+                }
+                BookLocation::Archive { path, dir, .. } => write!(e, "{}/{dir}", path.display())?,
+            }
+
+            writeln!(e, ": no volume number")?;
+        }
+
         let book = Rc::new(book);
 
         // An empty name (e.g. images at the input or archive root) is never a series name.
