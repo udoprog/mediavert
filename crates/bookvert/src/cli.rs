@@ -341,6 +341,10 @@ impl FromStr for Pat {
             return Ok(pat);
         }
 
+        if s == "full" {
+            return Ok(Pat::Full);
+        }
+
         let regex = Regex::new(s)?;
         Ok(Pat::Regex(regex))
     }
@@ -855,6 +859,14 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         }
 
         state.volumes.push(volume);
+    }
+
+    if state.volumes.is_empty() {
+        e.set_color(&warn_col)?;
+        write!(e, "[warning] ")?;
+        e.reset()?;
+        writeln!(e, "No books found or matched")?;
+        return Ok(());
     }
 
     // Automatically determine name to use if possible.
