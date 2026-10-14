@@ -514,7 +514,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
     }
 
     for file in sources {
-        if !trashable[&file] {
+        if !trashable[&file] || tasks.keep_files.contains(&file) {
             continue;
         }
 

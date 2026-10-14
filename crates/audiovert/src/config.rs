@@ -1,6 +1,7 @@
 use core::fmt;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -48,6 +49,11 @@ impl Config {
         let mut to_formats = BTreeSet::new();
         let mut sources = Vec::new();
         let mut pre_remove = Vec::new();
+        // Canonical paths of walked files, so overlapping path arguments
+        // don't produce the same source twice.
+        let mut walked_files = HashSet::new();
+        // Normalised destinations planned so far, and the source writing each.
+        let mut planned = HashMap::<PathBuf, Source>::new();
 
         for walk_path in &self.paths {
             let dir = if walk_path.is_file() {
@@ -68,6 +74,10 @@ impl Config {
                 let walked = entry.path();
 
                 if !walked.is_file() {
+                    continue;
+                }
+
+                if !walked_files.insert(walked.canonicalize()?) {
                     continue;
                 }
 
@@ -193,6 +203,28 @@ impl Config {
                             continue;
                         }
 
+                        match planned.entry(normalize(&to_path)?) {
+                            Entry::Occupied(e) => {
+                                tasks.errors.push(PathError {
+                                    source: source.clone(),
+                                    messages: vec![format!(
+                                        "output {} is also the output of {}",
+                                        shell::path(&to_path),
+                                        tasks.db.describe(e.get())?
+                                    )],
+                                });
+
+                                if let Source::File { file } = source {
+                                    tasks.keep_files.insert(file);
+                                }
+
+                                continue;
+                            }
+                            Entry::Vacant(e) => {
+                                e.insert(source.clone());
+                            }
+                        }
+
                         let to_path = MaybeLink::new(to_path);
                         let exists;
 
@@ -288,6 +320,34 @@ impl Config {
         } else {
             Ok(true)
         }
+    }
+}
+
+/// Normalise a path that might not exist yet, by canonicalising its deepest
+/// existing ancestor.
+fn normalize(path: &Path) -> Result<PathBuf> {
+    let mut rest = Vec::new();
+    let mut current = path;
+
+    loop {
+        if let Ok(canonical) = current.canonicalize() {
+            let mut out = canonical;
+            out.extend(rest.iter().rev());
+            return Ok(out);
+        }
+
+        let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
+            let mut out = std::path::absolute(current)?;
+            out.extend(rest.iter().rev());
+            return Ok(out);
+        };
+
+        rest.push(name);
+        current = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
     }
 }
 
@@ -540,6 +600,17 @@ impl Db {
         }
 
         Ok(())
+    }
+
+    /// Describe a source in one line.
+    pub(crate) fn describe(&self, source: &Source) -> Result<String> {
+        match source {
+            Source::File { file } => Ok(shell::path(self.file(*file)?).to_string()),
+            Source::Archive { archive, path } => {
+                let archive = self.archive(*archive)?;
+                Ok(format!("{}:/{path}", shell::path(&archive.path)))
+            }
+        }
     }
 
     /// Get the file path if the source is a regular file.

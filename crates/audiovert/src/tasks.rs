@@ -1,15 +1,17 @@
 use core::fmt;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 
-use crate::config::{Db, Source};
+use crate::config::{Db, FileId, Source};
 use crate::format::Format;
 use crate::link::{Link, MaybeLink};
 use crate::meta::Meta;
 
 pub(crate) struct Tasks {
     pub(crate) errors: Vec<PathError>,
+    /// Source files that must not be trashed.
+    pub(crate) keep_files: HashSet<FileId>,
     pub(crate) matching_conversions: Vec<MatchingConversion>,
     pub(crate) tasks: Vec<Task>,
     pub(crate) to_trash: Vec<Trash>,
@@ -23,6 +25,7 @@ impl Tasks {
     pub(crate) fn new() -> Self {
         Self {
             errors: Vec::new(),
+            keep_files: HashSet::new(),
             matching_conversions: Vec::new(),
             tasks: Vec::new(),
             to_trash: Vec::new(),
