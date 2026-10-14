@@ -45,7 +45,6 @@ pub(crate) struct Config {
 impl Config {
     /// Populate tasks based on configuration.
     pub(crate) fn populate(&self, tasks: &mut Tasks) -> Result<()> {
-        let mut meta_errors = Vec::new();
         let mut to_formats = BTreeSet::new();
         let mut sources = Vec::new();
         let mut pre_remove = Vec::new();
@@ -136,6 +135,7 @@ impl Config {
                     }
 
                     let mut meta = None;
+                    let mut meta_errors = Vec::new();
 
                     let id_parts =
                         meta::Parts::from_path(&source, &tasks.db, &mut meta_errors, &mut meta)?;
@@ -150,15 +150,12 @@ impl Config {
                                 "could not extract required tags (see --meta-dump-error)"
                                     .to_string(),
                             );
+                            tasks.errors.push(PathError {
+                                source,
+                                messages: meta_errors,
+                            });
                             continue;
                         };
-
-                        if !meta_errors.is_empty() {
-                            tasks.errors.push(PathError {
-                                source: source.clone(),
-                                messages: meta_errors.drain(..).collect(),
-                            });
-                        }
 
                         Some(id_parts)
                     } else {
