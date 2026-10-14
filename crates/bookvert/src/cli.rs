@@ -603,7 +603,10 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
     for (_, book) in books {
         let book = Rc::new(book);
 
-        state.names.insert(book.name.clone());
+        // An empty name (e.g. images at the input or archive root) is never a series name.
+        if !book.name.trim().is_empty() {
+            state.names.insert(book.name.clone());
+        }
 
         for &n in &book.numbers {
             by_number.entry(n).or_default().push(book.clone());
