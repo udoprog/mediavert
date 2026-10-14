@@ -131,10 +131,14 @@ pub fn entry(opts: &Audiovert) -> Result<()> {
     let mut forced_bitrates = HashSet::new();
 
     for bitrate in &opts.bitrates {
+        let mut matched = false;
+
         for (format, to) in bitrate.from.pick_bitrates(&mut bitrates) {
             let Some(default_bitrate) = format.default_bitrate() else {
-                bail!("Cannot set custom bitrate for format: {format}");
+                continue;
             };
+
+            matched = true;
 
             if opts.force_bitrates {
                 forced_bitrates.insert(format);
@@ -145,6 +149,10 @@ pub fn entry(opts: &Audiovert) -> Result<()> {
             } else {
                 bitrate.bitrate
             };
+        }
+
+        if !matched {
+            bail!("Cannot set custom bitrate for {}", bitrate.from);
         }
     }
 
