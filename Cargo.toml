@@ -10,4 +10,4 @@ clap = { version = "4.5.53", features = ["derive", "unicode", "wrap_help"] }
 ignore = "0.4.25"
 relative-path = "2.0.1"
 termcolor = "1.4.1"
-zip = "8.1.0"
+zip = "9.1.3"

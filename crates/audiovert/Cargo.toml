@@ -19,5 +19,5 @@ clap.workspace = true
 termcolor.workspace = true
 ignore.workspace = true
 jiff = "0.2.16"
-lofty = "0.23.2"
+lofty = "0.25.5"
 relative-path.workspace = true

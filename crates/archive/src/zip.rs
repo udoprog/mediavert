@@ -21,9 +21,10 @@ pub(super) fn enumerate(
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|e| Kind::ZipByIndex(e, i))?;
 
+        let name = file.name().map_err(|e| Kind::ZipByIndex(e, i))?;
         let m = ArchiveMetadata { size: file.size() };
 
-        sources(file.name(), m)?;
+        sources(&name, m)?;
     }
 
     Ok(())
@@ -36,7 +37,7 @@ pub(super) fn contents(archive_path: &Path, path: &RelativePath) -> Result<Optio
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(|e| Kind::ZipByIndex(e, i))?;
 
-        if file.name() != path.as_str() {
+        if file.name().map_err(|e| Kind::ZipByIndex(e, i))? != path.as_str() {
             continue;
         }
 
@@ -54,12 +55,13 @@ pub(super) fn read(
     reader: &mut dyn FnMut(&mut dyn Entry) -> Result<()>,
 ) -> Result<()> {
     struct ZipEntry<'a> {
+        name: String,
         file: ZipFile<'a, File>,
     }
 
     impl Entry for ZipEntry<'_> {
         fn path(&self) -> Option<&RelativePath> {
-            Some(RelativePath::new(self.file.name()))
+            Some(RelativePath::new(&self.name))
         }
 
         fn read_to_end(&mut self, out: &mut Vec<u8>) -> Result<()> {
@@ -73,7 +75,11 @@ pub(super) fn read(
 
     for i in 0..archive.len() {
         let file = archive.by_index(i).map_err(|e| Kind::ZipByIndex(e, i))?;
-        let mut entry = ZipEntry { file };
+        let name = file
+            .name()
+            .map_err(|e| Kind::ZipByIndex(e, i))?
+            .into_owned();
+        let mut entry = ZipEntry { name, file };
         reader(&mut entry)?;
     }
 
