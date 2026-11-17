@@ -18,6 +18,6 @@ anyhow.workspace = true
 clap.workspace = true
 termcolor.workspace = true
 ignore.workspace = true
-jiff = "0.2.16"
+jiff = "1"
 lofty = "0.25.5"
 relative-path.workspace = true
