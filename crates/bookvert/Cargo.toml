@@ -6,7 +6,6 @@ edition = "2024"
 description = "Conveniently convert a batch of directories into a book formats like .cbz"
 documentation = "https://docs.rs/mediavert"
 readme = "README.md"
-homepage = "https://github.com/udoprog/mediavert"
 repository = "https://github.com/udoprog/mediavert"
 license = "MIT OR Apache-2.0"
 keywords = ["cbz", "cli", "comic", "tui"]

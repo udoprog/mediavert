@@ -34,7 +34,7 @@ jobs:
       image: fedora:${{matrix.fedora}}
     steps:
       - run: cat /etc/fedora-release
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: dnf install --assumeyes gcc gcc-c++ git
@@ -46,7 +46,7 @@ jobs:
           MEDIAVERT_VERSION: ${{steps.release.outputs.version}}
       - run: kick rpm --append fc${{matrix.fedora}} --output dist
       - run: kick deb --output dist
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-fedora-${{matrix.fedora}}
           path: dist
@@ -56,7 +56,7 @@ jobs:
     needs: [fedora]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v7
+      - uses: actions/download-artifact@v8
         with: { pattern: "dist-*", merge-multiple: true, path: dist }
       - uses: udoprog/actions@kick
       - run: kick gh release --github-action --upload "dist/*"

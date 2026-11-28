@@ -4,12 +4,11 @@ version = "0.0.8"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 description = "A tool to perform batch conversion of music"
-documentation = "https://docs.rs/audiovert"
+documentation = "https://docs.rs/mediavert"
 readme = "README.md"
-homepage = "https://github.com/udoprog/mediavert"
 repository = "https://github.com/udoprog/mediavert"
 license = "MIT OR Apache-2.0"
-keywords = ["audio", "cli", "music", "mp3"]
+keywords = ["audio", "cli", "mp3", "music"]
 categories = ["command-line-utilities"]
 
 [dependencies]
