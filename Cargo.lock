@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "audiovert"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "anyhow",
  "archive",
@@ -202,7 +202,7 @@ dependencies = [
 
 [[package]]
 name = "bookvert"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "anyhow",
  "archive",
@@ -1149,7 +1149,7 @@ dependencies = [
 
 [[package]]
 name = "mediavert"
-version = "0.0.8"
+version = "0.0.9"
 dependencies = [
  "anyhow",
  "audiovert",

@@ -1,0 +1,7 @@
+[build]
+target = "index.html"
+dist = "dist"
+
+[watch]
+watch = [".", "../manual", "../doc"]
+ignore = ["target", "dist"]

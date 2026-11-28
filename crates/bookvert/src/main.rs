@@ -1,4 +1,4 @@
-//! A tool to perform batch conversion of audio.
+//! A tool to perform batch conversion of books.
 //!
 //! See [`bookvert`] documentation for more information.
 //!
