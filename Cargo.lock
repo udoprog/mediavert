@@ -110,25 +110,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "archive"
-version = "0.0.0"
-dependencies = [
- "relative-path",
- "sevenz-rust2",
- "unrar",
- "zip",
-]
-
-[[package]]
 name = "audiovert"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
- "archive",
  "clap",
  "ignore",
  "jiff",
  "lofty",
+ "mediavert-archive",
  "relative-path",
  "termcolor",
 ]
@@ -202,13 +192,13 @@ dependencies = [
 
 [[package]]
 name = "bookvert"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
- "archive",
  "clap",
  "ignore",
  "language-tags",
+ "mediavert-archive",
  "ratatui",
  "regex",
  "relative-path",
@@ -1149,12 +1139,22 @@ dependencies = [
 
 [[package]]
 name = "mediavert"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
  "audiovert",
  "bookvert",
  "clap",
+]
+
+[[package]]
+name = "mediavert-archive"
+version = "0.0.10"
+dependencies = [
+ "relative-path",
+ "sevenz-rust2",
+ "unrar",
+ "zip",
 ]
 
 [[package]]

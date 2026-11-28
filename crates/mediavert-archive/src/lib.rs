@@ -1,3 +1,6 @@
+//! In-memory reading of `.zip`, `.rar` and `.7z` archives, used by
+//! [bookvert](https://docs.rs/bookvert) and [audiovert](https://docs.rs/audiovert).
+
 mod _7z;
 mod entry;
 mod error;

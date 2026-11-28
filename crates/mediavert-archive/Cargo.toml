@@ -1,0 +1,17 @@
+[package]
+name = "mediavert-archive"
+version = "0.0.10"
+authors = ["John-John Tedro <udoprog@tedro.se>"]
+edition = "2024"
+description = "In-memory reading of zip, rar and 7z archives for mediavert"
+documentation = "https://docs.rs/mediavert-archive"
+repository = "https://github.com/udoprog/mediavert"
+license = "MIT OR Apache-2.0"
+keywords = ["7z", "archive", "rar", "zip"]
+categories = ["compression"]
+
+[dependencies]
+unrar = "0.5.8"
+zip.workspace = true
+sevenz-rust2 = "0.27.0"
+relative-path.workspace = true
