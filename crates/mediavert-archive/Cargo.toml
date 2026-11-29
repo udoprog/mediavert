@@ -1,6 +1,6 @@
 [package]
 name = "mediavert-archive"
-version = "0.0.11"
+version = "0.0.12"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 description = "In-memory reading of zip, rar and 7z archives for mediavert"
