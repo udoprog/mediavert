@@ -5,3 +5,8 @@ dist = "dist"
 [watch]
 watch = [".", "../manual", "../doc"]
 ignore = ["target", "dist"]
+
+[[module]]
+package = "reinstallme-trug"
+version = "0.1.1"
+config = { name = "mediavert", repo = "udoprog/mediavert", platforms = ["x86_64-linux", "aarch64-macos"], version = "any", windows = "zip", binaries = ["mediavert", "bookvert", "audiovert"] }
