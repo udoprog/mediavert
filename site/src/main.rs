@@ -1,4 +1,5 @@
-//! mediavert's site: what mediavert is for, and its manual rendered from `manual/`.
+//! mediavert's site: what mediavert is for, and its manual rendered from
+//! `manual/` by the trug-manual module and compiled in.
 
 mod home;
 mod manual;
@@ -84,7 +85,10 @@ fn App() -> Html {
 
     let page = match &*route {
         Route::Home { .. } => html! { <home::Home /> },
-        Route::Manual { page, .. } => html! { <manual::Manual route={page.clone()} /> },
+        Route::Manual { page, .. } => html! {
+            <sockel::Manual manual={manual::get()} route={AttrValue::from(page.clone())}
+                class={class::MANUAL} />
+        },
     };
 
     let in_manual = matches!(&*route, Route::Manual { .. });
@@ -117,5 +121,9 @@ fn App() -> Html {
 }
 
 fn main() {
+    // Decoded before the first render, which then fits in one of yew's frames: past its 16 ms
+    // deadline yew paints before running effects, and a deep link would show the page's top
+    // before scrolling to its heading.
+    let _ = manual::get();
     yew::Renderer::<App>::new().render();
 }
