@@ -10,11 +10,11 @@ package = "reinstallme-trug"
 version = "0.1.1"
 config = { name = "mediavert", repo = "udoprog/mediavert", platforms = ["x86_64-linux", "aarch64-macos"], version = "any", windows = "zip", binaries = ["mediavert", "bookvert", "audiovert"] }
 
-# manual.json is rendered from ../manual by the trug-manual module, with the
+# manual.rs is rendered from ../manual by the trug-manual module, with the
 # images its pages embed, and compiled in through build.rs.
 [[module]]
 package = "trug-manual"
-version = "0.2"
+version = "0.3"
 root = ".."
 read = ["manual/**/*.md", "doc/**"]
 config = { source = "manual", blob = "https://github.com/udoprog/mediavert/blob/main/" }
