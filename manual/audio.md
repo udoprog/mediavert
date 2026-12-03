@@ -18,7 +18,7 @@ archives) are matched case-insensitively.
 ## Quick start
 
 Preview a run first with `--dry-run` / `-D` to see every planned task without
-changing any files (add `-v` / `--verbose` for extra detail):
+changing any files (a dry run also turns on verbose output):
 
 ```sh
 mediavert audio --dry-run --to sorted unsorted
