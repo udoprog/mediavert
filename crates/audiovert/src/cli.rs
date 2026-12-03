@@ -205,7 +205,7 @@ pub fn entry(opts: &Audiovert) -> Result<()> {
         to_dir: opts.to.clone(),
         trash_source: opts.trash_source,
         trash,
-        verbose: opts.verbose,
+        verbose: opts.verbose || opts.dry_run,
     };
 
     if config.paths.is_empty() {
