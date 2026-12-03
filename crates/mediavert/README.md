@@ -6,35 +6,40 @@
 [<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/udoprog/mediavert/ci.yml?branch=main&style=for-the-badge" height="20">](https://github.com/udoprog/mediavert/actions?query=branch%3Amain)
 [<img alt="manual" src="https://img.shields.io/badge/manual-mediavert-0f766e?style=for-the-badge&logo=mdbook&logoColor=white" height="20">](https://udoprog.github.io/mediavert/#/manual/)
 
-Batch-convert comics, manga, and music libraries without the mess.
+Batch-convert comic books and music libraries from folders and archives.
 
-**mediavert** turns scattered folders and archives (`.zip`, `.cbz`, `.rar`,
-`.cbr`, `.7z`, `.cb7`) into cleanly named `.cbz` books and tag-organized
-music collections in a single pass.
+**mediavert** is a command-line tool for organizing media stored across
+folders and `.zip`, `.rar`, or `.7z` archives. It bundles two subcommands
+(also installed as standalone binaries):
 
-* **Archives without unpacking.** Read `.zip`, `.rar`, and `.7z` archives
-  directly in memory—no temporary extraction folders or leftover clutter.
-* **Safe by default.** Preview every plan with `--dry-run`, detect
-  destination collisions before work begins, write atomically via `.part`
-  files, and never overwrite existing files without `--force`.
-* **Interactive TUI or scripted policies.** Resolve duplicate comic chapters
-  visually in a terminal UI or automate selection with `--pick` predicates.
-* **ComicInfo.xml built in.** Embed series, author, artist, publisher,
-  genre, language, and manga reading direction into generated `.cbz` books.
-* **Tag-aware music sorting.** Transcode lossless audio (`flac`, `wav`) with
-  custom bitrates and organize tracks into `Artist/Album (Year)` hierarchies
-  from embedded tags.
-* **Non-destructive cleanup.** Hard-link unchanged lossy audio by default
-  and move processed sources to a clash-free trash directory only after
-  every task succeeds.
+* [`bookvert`] ([git][bookvert-git]) — `mediavert books`: package folders
+  and archives of comic or manga images into numbered `.cbz` comic-book
+  archives with `ComicInfo.xml` metadata.
+* [`audiovert`] ([git][audiovert-git]) — `mediavert audio`: convert lossless
+  music with `ffmpeg` and optionally organize tracks by their embedded tags.
 
-It combines two specialized tools as subcommands (also available as
-standalone binaries):
-
-* [`bookvert`] ([git][bookvert-git]) — `mediavert books`: batch-convert
-  directories and archives of images into `.cbz` books.
-* [`audiovert`] ([git][audiovert-git]) — `mediavert audio`: batch-convert
-  and organize tagged or untagged music libraries.
+* **Reads archives directly.** Reads `.zip`, `.rar`, and `.7z` archives (as
+  well as comic archives `.cbz`, `.cbr`, and `.cb7`) in memory without
+  unpacking them into temporary folders first.
+* **Safe by default.** Preview changes with `--dry-run`, catch destination
+  collisions before writing, leave existing files alone unless `--force` is
+  set, and write outputs through temporary `.part` files so interrupted runs
+  leave no half-written files behind.
+* **Interactive or scripted book selection.** Review detected volumes and
+  choose between duplicate releases in an interactive terminal picker, or
+  automate selection with `--pick` rules.
+* **Comic metadata built in.** Writes a `ComicInfo.xml` metadata file into
+  every `.cbz` archive—with series, volume number, and page count, plus
+  optional author, artist, publisher, genre, language, and manga reading
+  direction.
+* **Audio conversion and tag sorting.** Converts lossless FLAC and WAV files
+  using `ffmpeg` (to 320 kbps MP3 by default, or OGG and AAC with custom
+  bitrates), and optionally sorts tracks into `Artist/Album (Year)` folders
+  with `--meta`.
+* **Careful file handling.** Hard-links unchanged lossy tracks by default to
+  avoid duplicating disk space. With `--trash-source`, source files are
+  moved to a trash folder (never overwriting existing files) only after
+  every task using them succeeds.
 
 **[Read the manual][manual]** for step-by-step guides and examples.
 

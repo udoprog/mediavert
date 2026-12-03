@@ -1,40 +1,59 @@
 # Converting books (`mediavert books`)
 
-**What you'll do:** turn loose folders and mixed archives of comic or manga
-pages into cleanly numbered `.cbz` volumes with optional `ComicInfo.xml`
-metadata.
+**What you'll do:** package loose folders and archives of comic or manga page
+images into consistently numbered `.cbz` comic-book archives with
+`ComicInfo.xml` reader metadata.
 
+Comic and manga downloads often arrive as a mix of directories and compressed
+archives, sometimes with duplicate or corrected releases for the same chapter.
 `mediavert books` (also available as the standalone `bookvert` binary) scans
-directories and archives (`.zip`, `.cbz`, `.rar`, `.cbr`, `.7z`, and `.cb7`)
-for image files (`jpg`/`jpeg`, `png`, `gif`, `bmp`, `webp`, `avif`,
-`tif`/`tiff`), groups them by volume, and builds `.cbz` files.
+those inputs, groups pages by volume number, lets you choose which copy to keep
+when duplicates exist, and writes `.cbz` files ready for comic readers. It has
+no external runtime dependencies.
+
+Supported inputs:
+
+* **Archives:** `.zip`, `.cbz`, `.rar`, `.cbr`, `.7z`, and `.cb7` (read in
+  memory without unpacking to disk).
+* **Images:** `jpg`/`jpeg`, `png`, `gif`, `bmp`, `webp`, `avif`, and
+  `tif`/`tiff`.
 
 ## Quick start
 
-Suppose you have a semi-structured series folder where one chapter has a
-duplicate fix release:
+Suppose you have a series folder where Chapter 1 has both an original release
+and a fixed release:
 
 * `That time I sorted books/Chapter 1/`
 * `That time I sorted books/Chapter 1 fix/`
 * `That time I sorted books/Chapter 2/`
 
-Run a dry run against the bundled example:
+Start with a `--dry-run` on the bundled example. This lets you step through the
+interactive picker and see what would be created without writing any files:
 
 ```sh
 mediavert books --dry-run --out /tmp/out "examples/That time I sorted books"
 ```
 
-Each folder (or archive) is assigned a volume number from its name: the number
-after the first volume or chapter keyword (`vol`, `volume`, `v`, `ch`,
-`chapter`, or `#`, such as `Vol 5`, `v2`, or `#3`), falling back to the last
-number in the name. Whenever a name contains more than one number, `bookvert`
-prints a warning naming the number it picked.
+## How volumes are numbered
 
-## Interactive TUI
+Each folder (or archive holding a single folder, or images at the archive root)
+is assigned a volume number from its name. When an archive contains several
+folders, each folder is numbered from its own name.
 
-When two or more sources map to the same volume number, `mediavert books` opens
-an interactive terminal UI so you can inspect page counts and sizes and choose
-which source to keep:
+`mediavert books` looks for the number after the first volume or chapter
+keyword (`vol`, `volume`, `v`, `ch`, `chapter`, or `#`, such as `Vol 5`, `v2`,
+or `#3`). If none of those keywords appear, it falls back to the last number in
+the name. Whenever a name contains more than one number, it prints a warning
+showing which volume number it picked; entries with no number are skipped with
+a warning.
+
+## Interactive terminal picker
+
+By default (unless `--non-interactive` / `-n` is passed), `mediavert books`
+opens an interactive terminal interface before writing anything. There you can
+review every detected volume, set or edit the series name, and—when two or more
+sources share the same volume number—compare page counts and file sizes to pick
+which copy to keep:
 
 ![Volumes overview](../doc/showcase.png)
 
@@ -46,42 +65,47 @@ confirm your selections, `mediavert books` writes:
 * `That time I sorted books 001.cbz`
 * `That time I sorted books 002.cbz`
 
-Use `--volume-digits <n>` to control zero-padding (default `3`, or `0` to fit
-the widest volume number).
+Inside each `.cbz`, pages are sorted lexically by filename and stored
+uncompressed (`p0.jpg`, `p1.jpg`, ... zero-padded to fit the page count)
+alongside `ComicInfo.xml`. Use `--volume-digits <n>` to control volume
+zero-padding (default `3`, or `0` to match the widest volume number).
 
 ## Scripted selection with `--pick`
 
-For unattended runs or repeatable scripts, pass `--pick` / `-p` (and
-`--non-interactive` / `-n` to fail instead of prompting if a choice remains
-unresolved).
+For unattended runs or scripts, pass `--pick` / `-p` to choose among duplicate
+releases automatically, together with `--non-interactive` / `-n` to skip the
+terminal picker and stop with an error if the series name is missing or any
+volume still has an unresolved choice.
 
-Format: `[from=]to`, with multiple predicates separated by commas. Predicates
-with a `from` selector are evaluated before catch-all predicates.
+Each rule has the form `[from=]to`, with multiple rules separated by commas.
+Rules that specify a `from` selector are checked before catch-all rules:
 
-* **`from`**: a volume number (`3`), a range (`n..m`, `n..=m`, `n..`, `..m`,
-  `..=m`, or `..`), or a `/regex/` matching book titles.
-* **`to`**: `first`, `last`, `most-pages`, `largest`, `smallest`, a zero-based
-  index (`0`, `1`, ...), or a regular expression matching the first book title
-  (wrap in `/regex/` if it contains `,` or `=`).
+* **`from`** (which volumes or candidates the rule applies to): a volume number
+  (`3`), a range (`n..m` exclusive, `n..=m` inclusive, `n..`, `..m`, `..=m`, or
+  `..`), or a `/regex/` matching candidate names.
+* **`to`** (which candidate to pick): `first`, `last`, `most-pages`, `largest`,
+  `smallest`, a zero-based index (`0`, `1`, ...), or a regular expression
+  matching the first candidate name (wrap in `/regex/` if it contains `,` or
+  `=`).
 
 Examples:
 
 ```sh
-# Always pick the version with the most pages
+# Always pick the release with the most pages
 mediavert books -n -p most-pages --name "My Series" --out out/ raw/
 
 # Prefer releases containing "fix", otherwise pick the largest file
 mediavert books -n -p "/fix/=last,largest" --name "My Series" --out out/ raw/
 
-# Mix per-volume rules with ranges
-mediavert books -n -p "3=1,1..=5=most-pages,first" --out out/ raw/
+# Combine per-volume rules with ranges and a fallback
+mediavert books -n -p "3=1,1..=5=most-pages,first" --name "My Series" --out out/ raw/
 ```
 
 ## Filtering volumes
 
-Narrow down which volumes are converted with `--include` / `-i` and
-`--exclude` / `-e`. Each accepts a single volume number, a range (`1..10`,
-`..=10`, `..`), a `/regex/`, or `full`:
+Limit which volumes are converted with `--include` / `-i` and `--exclude` /
+`-e`. Each accepts a single volume number, a range (`1..10`, `..=10`, `..`), a
+`/regex/` matching the book name, or `full` to match every volume:
 
 ```sh
 mediavert books --include 1..=10 --exclude /draft/ --out out/ raw/
@@ -89,9 +113,10 @@ mediavert books --include 1..=10 --exclude /draft/ --out out/ raw/
 
 ## Embedding `ComicInfo.xml` metadata
 
-`mediavert books` can generate and embed `ComicInfo.xml` inside each output
-`.cbz` so comic readers and library managers (like Komga, Kavita, or Calibre)
-pick up series metadata automatically:
+Every generated `.cbz` includes a `ComicInfo.xml` metadata file (used by comic
+library managers such as Komga, Kavita, and Calibre) with the title, series
+name, volume number, and page count. You can fill in additional fields with
+command-line flags:
 
 ```sh
 mediavert books \
@@ -107,12 +132,17 @@ mediavert books \
 ```
 
 Available metadata flags: `--series`, `--author` (alias `--writer`), `--artist`
-(alias `--penciller`), `--publisher`, `--genre`, `--language`, `--manga`
-(`Yes`, `No`, or `YesAndRightToLeft`), and `--summary`.
+(alias `--penciller`), `--publisher`, `--genre`, `--language` (ISO language
+code such as `en` or `ja`), `--manga` (`Yes`, `No`, or `YesAndRightToLeft`),
+and `--summary`.
 
-## Safe archive handling
+## Safe archive and file handling
 
-Archives (`.zip`, `.cbz`, `.rar`, `.cbr`, `.7z`, `.cb7`) are read directly
-without needing to extract them to disk first. Entries with unsafe paths
-(absolute paths, drive prefixes, or `..` traversal) are skipped with a warning.
-Existing output files are never overwritten unless `--force` / `-f` is given.
+* **In-memory archive reading:** `.zip`, `.cbz`, `.rar`, `.cbr`, `.7z`, and
+  `.cb7` archives are read directly without extracting them to a temporary
+  folder.
+* **Path safety:** archive entries with unsafe paths (absolute paths, drive
+  prefixes, or `..` traversal) are skipped with a warning.
+* **Safe writes:** each `.cbz` is written to a temporary `.part` file first and
+  renamed into place only when complete. Existing output files are never
+  overwritten unless `--force` / `-f` is passed.

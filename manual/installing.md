@@ -22,10 +22,10 @@ change what it does:
 * `MEDIAVERT_INSTALL_DIR` installs somewhere else, such as
   `MEDIAVERT_INSTALL_DIR=~/bin`.
 * `MEDIAVERT_VERSION` installs a specific release tag instead of the latest,
-  such as `0.0.8` or a dated build like `2026-11-28`.
+  such as `0.0.12` or a dated build like `2026-11-28`.
 
 ```sh
-curl -fsSL https://udoprog.github.io/mediavert/install.sh | MEDIAVERT_VERSION=0.0.8 sh
+curl -fsSL https://udoprog.github.io/mediavert/install.sh | MEDIAVERT_VERSION=0.0.12 sh
 ```
 
 If the install directory isn't on your `PATH`, the script prints a reminder.
@@ -44,7 +44,8 @@ Windows, unpack the `.zip` archive and place `mediavert.exe` (and optionally
 
 ## From crates.io or source
 
-With a recent Rust toolchain, install directly from crates.io:
+With a recent Rust toolchain and a C++ compiler (needed to build the bundled
+`unrar` library), install directly from crates.io:
 
 ```sh
 cargo install --locked mediavert
@@ -60,9 +61,10 @@ cargo install --locked audiovert
 ## Optional runtime dependency: `ffmpeg`
 
 * `mediavert books` (`bookvert`) has **no external runtime dependencies**.
-* `mediavert audio` (`audiovert`) invokes `ffmpeg` when transcoding audio
-  between formats. Make sure `ffmpeg` is on your `PATH`, or pass
-  `--ffmpeg-bin <path>` to point to a specific binary.
+* `mediavert audio` (`audiovert`) calls `ffmpeg` whenever it converts audio
+  from one format to another (for example, FLAC to MP3). If you only link or
+  copy files without converting, `ffmpeg` is not called. Make sure `ffmpeg` is
+  on your `PATH`, or pass `--ffmpeg-bin <path>` to point to a specific binary.
 
 ## Check that it works
 
@@ -74,5 +76,5 @@ mediavert audio --help
 
 ## Next
 
-* Package comics and manga into `.cbz`: [Converting books](books.md).
-* Transcode and organize music: [Converting audio](audio.md).
+* Package comics and manga into `.cbz` archives: [Converting books](books.md).
+* Convert and organize music libraries: [Converting audio](audio.md).

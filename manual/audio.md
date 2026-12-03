@@ -1,32 +1,42 @@
 # Converting audio (`mediavert audio`)
 
-**What you'll do:** batch-convert lossless music libraries, process zipped or
-rared albums in memory, and organize tracks into a clean directory structure
-built from embedded tags.
+**What you'll do:** convert lossless music into portable formats, read zipped
+or rared albums directly in memory, and optionally sort tracks into folders
+built from their embedded tags.
 
-`mediavert audio` (also available as the standalone `audiovert` binary)
-recursively scans directories and archives (`.zip`, `.rar`, `.7z`) for audio
-files (`flac`, `wav`, `mp3`, `ogg`, `aac`) while skipping hidden files and
-matching extensions case-insensitively.
+Music downloads often mix bulky lossless albums (`flac`, `wav`), compressed
+tracks (`mp3`, `ogg`, `aac`), and compressed archives in inconsistent folder
+layouts. `mediavert audio` (also available as the standalone `audiovert`
+binary) scans those folders and archives recursively, converts lossless audio
+with `ffmpeg`, links or copies tracks that already match the target format, and
+can organize the result by audio tags.
+
+Hidden files are skipped, `.gitignore` and `.ignore` files are not applied, and
+extensions (`flac`, `wav`, `mp3`, `ogg`, `aac`, plus `.zip`, `.rar`, and `.7z`
+archives) are matched case-insensitively.
 
 ## Quick start
 
-Always preview a run first with `--dry-run` / `-D` (which also enables verbose
-output):
+Preview a run first with `--dry-run` / `-D` to see every planned task without
+changing any files (add `-v` / `--verbose` for extra detail):
 
 ```sh
 mediavert audio --dry-run --to sorted unsorted
 ```
 
-By default:
+With the default rules:
 
 * **Lossless** files (`flac`, `wav`) are converted via `ffmpeg` to `mp3` at
-  `320kbps`.
+  `320 kbps`.
 * **Lossy** files (`mp3`, `ogg`, `aac`) are hard-linked into the destination
-  directory (or copied when read from an archive, or moved with `--move`).
-* Existing destination files are left untouched unless `--force` / `-f` is set.
-* Two inputs that would write to the same destination path are caught as a
-  collision error before work starts.
+  directory so they do not duplicate disk space (files read from archives are
+  copied, and `--move` moves regular files instead of linking).
+* **Destination:** `--to <dir>` writes into a separate output directory.
+  Without `--to`, conversions happen in place inside the searched folder.
+* **Safety checks:** existing destination files are skipped unless `--force` /
+  `-f` is set. If two inputs would write to the same destination path,
+  `mediavert audio` reports a collision error and aborts before starting work
+  (unless `--keep-going` / `-k` is passed).
 
 Once the plan looks right, remove `--dry-run`:
 
@@ -34,34 +44,11 @@ Once the plan looks right, remove `--dry-run`:
 mediavert audio --to sorted unsorted
 ```
 
-## Organizing by tags with `--meta`
-
-Pass `--meta` to build destination paths from embedded audio tags instead of
-mirroring the input folder layout:
-
-```text
-{Artist}/{Album} ({Year})/[{Media} {Disc:02}/]{Artist} - {Album} - {Track:02} - {Title}.{ext}
-```
-
-The disc subdirectory is included automatically when an album has more than one
-disc. Try it on the bundled example (which intentionally includes a duplicate
-album across a directory and an archive, so `-k` / `--keep-going` reports the
-collision and processes the rest):
-
-```sh
-mediavert audio --meta -D -k examples/unsorted --to examples/sorted
-```
-
-A track missing any required tag (year, album, artist, title, or track number)
-is reported as an error and skipped. Use `--meta-dump` or `--meta-dump-error`
-to inspect tags, and `--meta-internal` to write tags with the built-in `lofty`
-writer instead of `ffmpeg`'s `-map_metadata`.
-
 ## Reading archives in memory
 
 When `mediavert audio` encounters `.zip`, `.rar`, or `.7z` archives, it reads
-them in memory and treats them just like directories named after the archive—no
-temporary extraction folder required:
+them in memory and treats each archive like a folder named after it—no
+temporary extraction directory needed:
 
 ```text
 input/
@@ -71,37 +58,77 @@ input/
     song2.flac
 ```
 
-## Custom conversion rules and bitrates
+Archive entries with unsafe paths (absolute paths, drive prefixes, or `..`
+traversal) are skipped.
 
-Override the default `lossless=mp3`, `lossy=same` rules with `-c` /
-`--conversion`:
+## Organizing by tags with `--meta`
+
+By default, output paths mirror the input folder layout. Pass `--meta` to build
+destination paths from embedded audio tags instead:
+
+```text
+{Artist}/{Album} ({Year})/[{Media} {Disc:02}/]{Artist} - {Album} - {Track:02} - {Title}.{ext}
+```
+
+The disc subfolder is added automatically when the tags report more than one
+disc (prefixed with the media type, such as `CD` or `12 Vinyl`, when present).
+Without `--to`, the tag-based folders are created inside the searched
+directory.
+
+Try it on the bundled example. It intentionally includes one album both as a
+folder and inside a `.7z` archive, so `-k` / `--keep-going` reports the
+collision and previews the rest:
 
 ```sh
-# Convert everything to 192kbps Ogg Vorbis
+mediavert audio --meta -D -k examples/unsorted --to examples/sorted
+```
+
+A track missing any required tag (year, album, artist, title, or track number)
+is reported as an error and skipped. Use `--meta-dump` to print tags for
+processed files, or `--meta-dump-error` to print tags only for files with
+metadata errors. By default `ffmpeg` copies tags with `-map_metadata 0`; pass
+`--meta-internal` to write tags with the built-in `lofty` tagger instead.
+
+## Custom conversion rules and bitrates
+
+Pass `-c` / `--conversion` to override the default `lossless=mp3` and
+`lossy=same` rules. Because specifying `-c` replaces the defaults, include
+`-c lossy=same` if you also want unchanged lossy files transferred.
+
+```sh
+# Convert lossless files to 256 kbps Ogg Vorbis and keep existing lossy files
+mediavert audio -c lossless=ogg -c lossy=same --bitrates ogg=256 --to sorted unsorted
+
+# Convert every supported audio file to 192 kbps Ogg Vorbis
 mediavert audio -c ogg --bitrates ogg=192 --to sorted unsorted
 
-# Convert FLAC to both MP3 and Ogg in one pass
+# Convert FLAC to both MP3 and Ogg in one run
 mediavert audio -c flac=mp3 -c flac=ogg --to sorted unsorted
 
 # Keep every file in its original format, just reorganize by tags
 mediavert audio --meta -c same --to sorted unsorted
 ```
 
-Supported selectors are `lossless`, `lossy`, or a specific format (`flac`,
-`wav`, `mp3`, `ogg`, `aac`), paired with a target format or `same`. Default
-bitrates are `320kbps` for `mp3` and `192kbps` for `ogg` and `aac`. Pass
-`--force-bitrates` to re-encode formats listed in `--bitrates` even when the
-source is already in that format.
+Each rule has the form `from=to`, a bare target format (converts every
+supported audio file to that format), or bare `same` (keeps every file as-is).
+Supported `from` selectors are `lossless`, `lossy`, or a specific format
+(`flac`, `wav`, `mp3`, `ogg`, `aac`), paired with a target format or `same`.
 
-## Atomic writes and safe trashing
+Default bitrates are `320 kbps` for `mp3` and `192 kbps` for `ogg` and `aac`
+(set `<format>=0` to use the default). Pass `--force-bitrates` to re-encode
+formats listed in `--bitrates` even when the source is already in that format.
 
-* **Atomic output**: conversions write to a `<target>.part` file (configurable
-  with `--part-ext`) and rename it into place only after `ffmpeg` and tagging
-  succeed. Leftover `.part` files from interrupted runs are cleaned up
-  automatically.
-* **Non-destructive cleanup**: pass `--trash-source` / `-r` to move source
-  files to a trash directory (`--trash`, defaulting to `~/trash` or `~/Trash`)
-  only after every task reading that source succeeds. Files in the trash are
-  never overwritten (clashes become `name (1).ext`), and directories emptied by
-  trashing are removed automatically. Archive entries and files transferred
-  with `--move` are never trashed.
+## Safe writes and non-destructive cleanup
+
+* **Temporary `.part` files:** conversions write to `<target>.part`
+  (customizable with `--part-ext`) and rename the file into place only after
+  `ffmpeg` and tagging succeed. Leftover `.part` files from interrupted runs
+  are cleaned up automatically on the next run.
+* **Trash instead of delete:** source files are never deleted. Pass
+  `--trash-source` / `-r` to move source files to a trash folder (`--trash`,
+  defaulting to `~/trash`, or `~/Trash` if it exists) only after every task
+  reading that source succeeds. Existing files in the trash are never
+  overwritten (conflicts become `name (1).ext`), and folders below a searched
+  path left empty by trashing are removed automatically. The trash folder must
+  be on the same filesystem as the sources. Files inside archives and files
+  moved with `--move` are never trashed.

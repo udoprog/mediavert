@@ -14,28 +14,28 @@ const FROM_SOURCE: &str = "cargo install --locked mediavert";
 /// The strengths, as the crate docs give them.
 const STRENGTHS: &[(&str, &str)] = &[
     (
-        "Archives without unpacking",
-        "Read .zip, .cbz, .rar, .cbr, .7z, and .cb7 archives directly in memory—no temporary extraction directories or leftover files.",
+        "Reads archives directly",
+        "Reads .zip, .rar, and .7z archives—as well as comic archives .cbz, .cbr, and .cb7—directly in memory, without unpacking them into temporary folders first.",
     ),
     (
         "Safe by default",
-        "Preview every plan with --dry-run, catch output collisions before work starts, write atomically via .part files, and never overwrite existing outputs without --force.",
+        "Preview changes with --dry-run, catch destination collisions before writing, leave existing files alone unless --force is set, and write outputs through temporary .part files so interrupted runs leave no half-written files behind.",
     ),
     (
-        "Interactive TUI or scripted policies",
-        "When multiple chapters or editions collide for the same volume, pick visually in a terminal UI or automate it with --pick predicates.",
+        "Interactive or scripted book selection",
+        "Review detected volumes and choose between duplicate releases in an interactive terminal picker, or automate selection with --pick rules such as most-pages, largest, or a filename pattern.",
     ),
     (
-        "ComicInfo.xml built in",
-        "Embed series, author, artist, publisher, genre, language, and manga reading direction directly into generated .cbz books.",
+        "Comic metadata built in",
+        "Writes a ComicInfo.xml metadata file into every .cbz archive—with series, volume number, and page count, plus optional author, artist, publisher, genre, language, and manga reading direction.",
     ),
     (
-        "Tag-aware music sorting",
-        "Turn scattered FLAC, WAV, MP3, OGG, and AAC folders and archives into cleanly structured Artist/Album (Year) libraries with --meta.",
+        "Audio conversion and tag sorting",
+        "Converts lossless FLAC and WAV files using ffmpeg (to 320 kbps MP3 by default, or OGG and AAC with custom bitrates), and optionally sorts tracks into Artist/Album (Year) folders from their embedded tags with --meta.",
     ),
     (
-        "Non-destructive cleanup",
-        "Hard-link unchanged lossy tracks by default, and move converted sources to a clash-free trash directory only after every task succeeds.",
+        "Careful file handling",
+        "Hard-links unchanged lossy tracks by default to avoid duplicating disk space. With --trash-source, source files are moved to a trash folder (never overwriting existing files) only after every task using them succeeds.",
     ),
 ];
 
@@ -49,31 +49,34 @@ struct Demo {
 /// Sessions taken from the manual's chapters, which explain them.
 const DEMOS: &[Demo] = &[
     Demo {
-        title: "Sort and convert music by tags",
-        about: "Read directories and zip/rar/7z archives, transcode lossless audio, and lay out tracks from embedded tags.",
+        title: "Sort music from folders and archives by tags",
+        about: "Preview how mediavert audio reads directories and zip, rar, or 7z archives, checks for collisions, and lays out tracks from embedded tags.",
         transcript: "> mediavert audio --meta --dry-run -k \\
     examples/unsorted --to examples/sorted
-Task #1/#18: transfer (hard-link)
-  from: examples/unsorted/Ghosts 1.zip (01 - Ghosts I.mp3)
+Task #1/#36: copying
+  zip: examples/unsorted/Ghosts 1.zip
+    /01 - Ghosts I.mp3
   to: examples/sorted/Nine Inch Nails/Ghosts I–IV (2008)/...",
         chapter: ("audio", "Converting audio"),
     },
     Demo {
-        title: "Package comics and manga into .cbz",
-        about: "Group folders and archives by volume, resolve duplicates by policy or TUI, and embed ComicInfo.xml.",
+        title: "Package comics and manga into .cbz books",
+        about: "Group folders and archives by volume number, pick between duplicates with --pick or the terminal picker, and embed ComicInfo.xml metadata.",
         transcript: "> mediavert books -n -p most-pages \\
     --name \"My Series\" --manga YesAndRightToLeft \\
     --out out/ raw/
-[write] out/My Series 001.cbz (24 pages)
-[write] out/My Series 002.cbz (22 pages)",
+[from] 001: raw/Chapter 1
+  [file] out/My Series 001.cbz (24 pages, 18432910 bytes)
+[from] 002: raw/Chapter 2
+  [file] out/My Series 002.cbz (22 pages, 16910420 bytes)",
         chapter: ("books", "Converting books"),
     },
     Demo {
         title: "Custom audio conversion rules",
-        about: "Target any combination of FLAC, WAV, MP3, OGG, and AAC with per-format bitrates and safe trashing.",
+        about: "Convert lossless files to 256 kbps Ogg Vorbis, hard-link existing lossy tracks, and move converted sources to the trash folder once they finish.",
         transcript: "> mediavert audio \\
-    -c lossless=mp3 -c flac=ogg \\
-    --bitrates mp3=320 --bitrates ogg=192 \\
+    -c lossless=ogg -c lossy=same \\
+    --bitrates ogg=256 \\
     --trash-source --to library/ inbox/",
         chapter: ("audio", "Converting audio"),
     },
@@ -120,12 +123,12 @@ pub fn Home() -> Html {
         <main class={class::HOME}>
             <section class={class::HERO}>
                 <Stack gap={Gap::Loose}>
-                    <h1 class={class::HERO_TITLE}>{ "Batch-convert comics and music without the mess" }</h1>
+                    <h1 class={class::HERO_TITLE}>{ "Batch-convert comic books and music libraries" }</h1>
                     <p class={class::LEAD}>
-                        { "mediavert turns scattered folders and zip, rar, and 7z archives into \
-                           cleanly named .cbz books and tag-organized music libraries—with an \
-                           interactive TUI, scripted pick policies, dry runs, and non-destructive \
-                           trashing." }
+                        { "mediavert is a command-line tool for organizing media stored across folders \
+                           and .zip, .rar, or .7z archives. It bundles two subcommands: mediavert books \
+                           packages comic and manga images into .cbz comic-book archives, and mediavert \
+                           audio converts lossless music and sorts tracks by their embedded tags." }
                     </p>
                     <Cluster>
                         <Button variant={ButtonVariant::Primary} href="#/manual/">{ "Read the manual" }</Button>
@@ -186,7 +189,7 @@ pub fn Home() -> Html {
                         <a href={format!("{GITHUB}/releases")}>{ "releases" }</a>
                         { ", or grab the .rpm / .deb packages on Linux." }
                     </p>
-                    <p>{ "Or install from crates.io with cargo:" }</p>
+                    <p>{ "Or install from crates.io with Cargo:" }</p>
                     <Cluster nowrap=true class={class::COMMAND}>
                         <CodeSnippet code={FROM_SOURCE} class={classes!(class::TERMINAL, sockel::class::GROW)} />
                         <CopyButton text={FROM_SOURCE} />

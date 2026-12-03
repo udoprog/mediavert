@@ -48,7 +48,7 @@ impl Route {
     pub fn title(&self) -> String {
         match self {
             Route::Home { .. } => {
-                String::from("mediavert: batch-convert comics and music without the mess")
+                String::from("mediavert: batch-convert comic books and music libraries")
             }
             Route::Manual { page, .. } => match manual::get().page(page) {
                 Some(page) => format!("{} · mediavert manual", page.title),
