@@ -2,6 +2,10 @@
 target = "index.html"
 dist = "dist"
 
+[style]
+classes = "src/style.rs"
+prefix = "site-"
+
 [watch]
 ignore = ["target", "dist"]
 
@@ -14,7 +18,7 @@ config = { name = "mediavert", repo = "udoprog/mediavert", platforms = ["x86_64-
 # images its pages embed, and compiled in through build.rs.
 [[module]]
 package = "trug-manual"
-version = "0.3"
+path = "/home/me/repo/trug/crates/trug-manual"
 root = ".."
 read = ["manual/**/*.md", "doc/**"]
 config = { source = "manual", blob = "https://github.com/udoprog/mediavert/blob/main/" }
