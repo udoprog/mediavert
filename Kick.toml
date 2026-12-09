@@ -1,5 +1,8 @@
 documentation = "https://udoprog.github.io/mediavert/#/manual/"
 
+[[version_group]]
+group = ["mediavert", "bookvert", "audiovert"]
+
 [[badges]]
 id = "manual"
 alt = "manual"
