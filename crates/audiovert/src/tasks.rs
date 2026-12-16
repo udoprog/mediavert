@@ -2,19 +2,17 @@ use core::fmt;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use crate::config::{Db, FileId, Source};
 use crate::format::Format;
-use crate::link::{Link, MaybeLink};
 use crate::meta::Meta;
 
 pub(crate) struct Tasks {
     pub(crate) errors: Vec<PathError>,
     /// Source files that must not be trashed.
     pub(crate) keep_files: HashSet<FileId>,
-    pub(crate) matching_conversions: Vec<MatchingConversion>,
     pub(crate) tasks: Vec<Task>,
-    pub(crate) to_trash: Vec<Trash>,
     pub(crate) already_exists: Vec<Exists>,
     pub(crate) unsupported: Vec<Unsupported>,
     pub(crate) db: Db,
@@ -26,9 +24,7 @@ impl Tasks {
         Self {
             errors: Vec::new(),
             keep_files: HashSet::new(),
-            matching_conversions: Vec::new(),
             tasks: Vec::new(),
-            to_trash: Vec::new(),
             already_exists: Vec::new(),
             unsupported: Vec::new(),
             db: Db::new(),
@@ -44,24 +40,13 @@ pub(crate) enum TransferKind {
     Move,
 }
 
-impl TransferKind {
-    #[inline]
-    pub(crate) fn symbolic_command(&self) -> &'static str {
-        match self {
-            TransferKind::Copy => "cp",
-            TransferKind::Link => "ln",
-            TransferKind::Move => "mv",
-        }
-    }
-}
-
 impl fmt::Display for TransferKind {
     #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            TransferKind::Copy => write!(f, "copying"),
-            TransferKind::Link => write!(f, "link"),
-            TransferKind::Move => write!(f, "move"),
+            TransferKind::Copy => write!(f, "copied"),
+            TransferKind::Link => write!(f, "linked"),
+            TransferKind::Move => write!(f, "moved"),
         }
     }
 }
@@ -71,15 +56,9 @@ pub(crate) enum TaskKind {
     /// Convert from one format to another.
     Convert {
         /// Path of a partially converted file.
-        part_path: MaybeLink,
-        /// Format to convert from.
-        from: Format,
+        part_path: PathBuf,
         /// Format to convert to.
         to: Format,
-        /// Whether conversion has been done.
-        converted: bool,
-        /// Whether metadata tagging has been done.
-        tagged: bool,
     },
     /// Transfer from source to destination.
     Transfer {
@@ -88,76 +67,45 @@ pub(crate) enum TaskKind {
     },
 }
 
-impl TaskKind {
-    #[inline]
-    pub(crate) fn is_completed(&self) -> bool {
-        match self {
-            TaskKind::Convert { converted, .. } => *converted,
-            TaskKind::Transfer { .. } => true,
-        }
-    }
-}
-
-impl fmt::Display for TaskKind {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            TaskKind::Convert { from, to, .. } => write!(f, "converting {} to {}", from, to),
-            TaskKind::Transfer { kind } => kind.fmt(f),
-        }
-    }
-}
-
-/// A collection of errors associated with a particular path.
+/// A problem with a source which keeps it from being planned.
 pub(crate) struct PathError {
     pub(crate) source: Source,
-    pub(crate) messages: Vec<String>,
+    pub(crate) message: String,
+    pub(crate) notes: Vec<String>,
+    pub(crate) hint: Option<&'static str>,
+}
+
+impl PathError {
+    pub(crate) fn new(source: Source, message: impl fmt::Display) -> Self {
+        Self {
+            source,
+            message: message.to_string(),
+            notes: Vec::new(),
+            hint: None,
+        }
+    }
 }
 
 /// A prepared task for conversion or transfer.
 pub(crate) struct Task {
-    pub(crate) index: usize,
     pub(crate) kind: TaskKind,
     pub(crate) source: Source,
-    pub(crate) to_path: MaybeLink,
-    pub(crate) moved: bool,
-    pub(crate) pre_remove: Vec<(&'static str, MaybeLink)>,
-}
-
-impl Task {
-    pub(crate) fn is_completed(&self) -> bool {
-        self.kind.is_completed() && self.moved && self.pre_remove.is_empty()
-    }
-}
-
-pub(crate) struct MatchingConversion {
-    pub(crate) source: Source,
-    pub(crate) from: Format,
-    pub(crate) to_formats: Vec<Format>,
-}
-
-pub(crate) enum TrashWhat {
-    SourceFile,
-}
-
-impl fmt::Display for TrashWhat {
-    #[inline]
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SourceFile => write!(f, "source file"),
-        }
-    }
+    pub(crate) to_path: PathBuf,
+    /// The destination already exists, so only `pre_remove` is left to do.
+    pub(crate) exists: bool,
+    /// Set once the destination is in place.
+    pub(crate) completed: bool,
+    pub(crate) pre_remove: Vec<(&'static str, PathBuf)>,
 }
 
 pub(crate) struct Trash {
-    pub(crate) what: TrashWhat,
-    pub(crate) path: Link,
+    pub(crate) path: PathBuf,
     pub(crate) name: OsString,
 }
 
 pub(crate) struct Exists {
     pub(crate) source: Source,
-    pub(crate) path: Link,
+    pub(crate) path: PathBuf,
 }
 
 pub(crate) struct Unsupported {

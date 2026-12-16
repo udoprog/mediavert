@@ -132,3 +132,23 @@ formats listed in `--bitrates` even when the source is already in that format.
   path left empty by trashing are removed automatically. The trash folder must
   be on the same filesystem as the sources. Files inside archives and files
   moved with `--move` are never trashed.
+
+## Output
+
+While it runs, `mediavert audio` shows what it is doing on stderr: scanning the
+inputs, then a line for each file it converts, links, copies or moves (or
+would, with `--dry-run`) with the source it came from, and a line for each
+source it moves to the trash. Unsupported files and files which cannot be
+planned, such as a collision or a track missing tags with `--meta`, are
+reported with the file they are about. A failed `ffmpeg` run shows the command
+and what it printed.
+
+The paths of the written files are printed on stdout, one per line, so they
+can be piped to another program. `--meta-dump` prints its tags on stdout too.
+
+* `--verbose` / `-v` also shows every step, the `ffmpeg` commands, and the
+  destinations which already exist. `--dry-run` turns it on.
+* `--quiet` / `-q` only shows what went wrong, and the written paths.
+* `--plain` prints only lines which stay, without redrawing what is running.
+  This is what happens anyway when stderr is not a terminal.
+* `--color <WHEN>` picks when to use colour: `auto`, `always`, or `never`.

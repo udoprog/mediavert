@@ -7,19 +7,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use archive::Archive;
+use fanfare::Scope;
 use relative_path::{Component, RelativePath, RelativePathBuf};
 
 use crate::bitrates::Bitrates;
 use crate::condition::Condition;
 use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
-use crate::link::{Link, Linkable, MaybeLink};
 use crate::meta;
-use crate::out::{Out, blank, error, info};
 use crate::shell;
-use crate::tasks::{
-    Exists, MatchingConversion, PathError, Task, TaskKind, Tasks, TransferKind, Unsupported,
-};
+use crate::tasks::{Exists, PathError, Task, TaskKind, Tasks, TransferKind, Unsupported};
 
 /// Configuration for conversions.
 pub(crate) struct Config {
@@ -40,7 +37,6 @@ pub(crate) struct Config {
     pub(crate) to_dir: Option<PathBuf>,
     pub(crate) trash_source: bool,
     pub(crate) trash: PathBuf,
-    pub(crate) verbose: bool,
 }
 
 impl Config {
@@ -49,10 +45,9 @@ impl Config {
     }
 
     /// Populate tasks based on configuration.
-    pub(crate) fn populate(&self, tasks: &mut Tasks) -> Result<()> {
+    pub(crate) fn populate(&self, scope: &Scope, tasks: &mut Tasks) -> Result<()> {
         let mut to_formats = BTreeSet::new();
         let mut sources = Vec::new();
-        let mut pre_remove = Vec::new();
         // Canonical paths of walked files, so overlapping path arguments
         // don't produce the same source twice.
         let mut walked_files = HashSet::new();
@@ -84,6 +79,7 @@ impl Config {
                 let entry = f.with_context(|| Message::Walking(walk_path.clone()))?;
 
                 let walked = entry.path();
+                scope.activity(shell::path(walked));
 
                 if !walked.is_file() {
                     continue;
@@ -104,7 +100,7 @@ impl Config {
                 if let Some(kind) = Archive::from_ext(ext) {
                     let archive_id = tasks.db.push_archive(SourceArchive {
                         kind,
-                        path: Link::new(walked)?,
+                        path: walked.to_owned(),
                     });
 
                     // Entries that could escape the archive are skipped by
@@ -123,7 +119,7 @@ impl Config {
                     )
                     .with_context(|| Message::ReadingArchive(walked.to_owned()))?;
                 } else {
-                    let file = tasks.db.push_file(Link::new(walked)?);
+                    let file = tasks.db.push_file(walked.to_owned());
                     let source = Source::File { file };
                     sources.push(source);
                 }
@@ -144,14 +140,6 @@ impl Config {
                         to_formats.extend(conversion.to_format(from));
                     }
 
-                    if !to_formats.is_empty() && self.verbose {
-                        tasks.matching_conversions.push(MatchingConversion {
-                            source: source.clone(),
-                            from,
-                            to_formats: to_formats.iter().cloned().collect(),
-                        });
-                    }
-
                     let mut meta = None;
                     let mut meta_errors = Vec::new();
 
@@ -164,10 +152,10 @@ impl Config {
                         ) {
                             Ok(id_parts) => id_parts,
                             Err(e) => {
-                                tasks.errors.push(PathError {
+                                tasks.errors.push(PathError::new(
                                     source,
-                                    messages: vec![format!("could not read tags: {e:#}")],
-                                });
+                                    format_args!("Cannot read tags: {e:#}"),
+                                ));
                                 continue;
                             }
                         }
@@ -181,13 +169,13 @@ impl Config {
 
                     let meta_parts = if self.meta {
                         let Some(id_parts) = id_parts else {
-                            meta_errors.push(
-                                "could not extract required tags (see --meta-dump-error)"
-                                    .to_string(),
-                            );
                             tasks.errors.push(PathError {
-                                source,
-                                messages: meta_errors,
+                                notes: meta_errors,
+                                hint: Some("pass `--meta-dump-error` to see the tags it has"),
+                                ..PathError::new(
+                                    source,
+                                    "Missing tags which are needed by `--meta`",
+                                )
                             });
                             continue;
                         };
@@ -198,7 +186,7 @@ impl Config {
                     };
 
                     for &to in &to_formats {
-                        debug_assert!(pre_remove.is_empty());
+                        let mut pre_remove = Vec::new();
 
                         let to_path = if let Some(to_dir) = &self.to_dir {
                             match &meta_parts {
@@ -240,14 +228,14 @@ impl Config {
                         if let Some(base) = base
                             && !is_under(&to_path, base)
                         {
-                            tasks.errors.push(PathError {
-                                source: source.clone(),
-                                messages: vec![format!(
-                                    "output {} is outside of {}",
+                            tasks.errors.push(PathError::new(
+                                source.clone(),
+                                format_args!(
+                                    "Output {} is outside of {}",
                                     shell::path(&to_path),
                                     shell::path(base)
-                                )],
-                            });
+                                ),
+                            ));
 
                             if let Source::File { file } = source {
                                 tasks.keep_files.insert(file);
@@ -262,14 +250,14 @@ impl Config {
 
                         match planned.entry(normalize(&to_path)?) {
                             Entry::Occupied(e) => {
-                                tasks.errors.push(PathError {
-                                    source: source.clone(),
-                                    messages: vec![format!(
-                                        "output {} is also the output of {}",
+                                tasks.errors.push(PathError::new(
+                                    source.clone(),
+                                    format_args!(
+                                        "Output {} is also the output of {}",
                                         shell::path(&to_path),
                                         tasks.db.describe(e.get())?
-                                    )],
-                                });
+                                    ),
+                                ));
 
                                 if let Source::File { file } = source {
                                     tasks.keep_files.insert(file);
@@ -282,18 +270,17 @@ impl Config {
                             }
                         }
 
-                        let to_path = MaybeLink::new(to_path);
                         let exists;
 
                         if to_path.exists() {
                             if !self.force {
                                 tasks.already_exists.push(Exists {
                                     source: source.clone(),
-                                    path: Link::new(&to_path)?,
+                                    path: to_path.clone(),
                                 });
                                 exists = true;
                             } else {
-                                pre_remove.push(("destination path (--force)", to_path.clone()));
+                                pre_remove.push(("existing destination", to_path.clone()));
                                 exists = false;
                             }
                         } else {
@@ -314,31 +301,22 @@ impl Config {
                                 },
                             }
                         } else {
-                            let part_path =
-                                MaybeLink::new(to_path.with_added_extension(&self.part_ext));
+                            let part_path = to_path.with_added_extension(&self.part_ext);
 
                             if part_path.exists() {
-                                pre_remove.push(("partial conversion file", part_path.clone()));
+                                pre_remove.push(("partial file", part_path.clone()));
                             }
 
-                            TaskKind::Convert {
-                                part_path,
-                                from,
-                                to,
-                                converted: exists,
-                                tagged: false,
-                            }
+                            TaskKind::Convert { part_path, to }
                         };
 
-                        let index = tasks.tasks.len();
-
                         tasks.tasks.push(Task {
-                            index,
                             kind,
                             source: source.clone(),
                             to_path,
-                            moved: exists,
-                            pre_remove: pre_remove.drain(..).collect(),
+                            exists,
+                            completed: exists && pre_remove.is_empty(),
+                            pre_remove,
                         });
                     }
                 }
@@ -346,37 +324,6 @@ impl Config {
         }
 
         Ok(())
-    }
-
-    /// Make directory for output file.
-    pub(crate) fn make_dir(
-        &self,
-        o: &mut Out<'_>,
-        what: impl fmt::Display,
-        path: &Path,
-    ) -> Result<bool> {
-        let Some(parent) = path.parent() else {
-            return Ok(true);
-        };
-
-        if parent.components().next().is_none() || parent.is_dir() {
-            return Ok(true);
-        }
-
-        info!(o, "making {what} dir");
-        let mut o = o.indent(1);
-        blank!(o, "mkdir -p {}", shell::path(parent));
-
-        if self.dry_run {
-            return Ok(true);
-        }
-
-        if let Err(e) = fs::create_dir_all(parent) {
-            error!(o, "{e}");
-            Ok(false)
-        } else {
-            Ok(true)
-        }
     }
 }
 
@@ -426,7 +373,7 @@ pub(crate) struct SourceArchive {
     /// Kind of the archive.
     pub(crate) kind: Archive,
     /// Path to the archive.
-    pub(crate) path: Link,
+    pub(crate) path: PathBuf,
 }
 
 impl SourceArchive {
@@ -435,7 +382,7 @@ impl SourceArchive {
         match self
             .kind
             .contents(&self.path, path)
-            .with_context(|| Message::ReadingArchive(self.path.to_path_buf()))?
+            .with_context(|| Message::ReadingArchive(self.path.clone()))?
         {
             Some(contents) => Ok(contents),
             None => Err(self.not_found(path)),
@@ -465,14 +412,14 @@ impl SourceArchive {
                 entries.insert(path, contents);
                 Ok(())
             })
-            .with_context(|| Message::ReadingArchive(self.path.to_path_buf()))?;
+            .with_context(|| Message::ReadingArchive(self.path.clone()))?;
 
         Ok(entries)
     }
 
     fn not_found(&self, path: &RelativePath) -> Error {
         Error::from(Message::NotFoundInArchive {
-            archive: self.path.to_path_buf(),
+            archive: self.path.clone(),
             path: path.to_owned(),
         })
     }
@@ -516,7 +463,7 @@ impl fmt::Display for ArchiveId {
 /// Data associated with tasks.
 pub(crate) struct Db {
     archives: Vec<SourceArchive>,
-    files: Vec<Link>,
+    files: Vec<PathBuf>,
     cache: RefCell<Option<ArchiveCache>>,
 }
 
@@ -532,7 +479,7 @@ impl Db {
 
     /// Get a file by its identifier.
     #[inline]
-    pub(crate) fn file(&self, id: FileId) -> Result<&Link> {
+    pub(crate) fn file(&self, id: FileId) -> Result<&Path> {
         let Some(file) = self.files.get(id.0) else {
             return Err(Error::from(Message::InvalidFileId(id)));
         };
@@ -552,7 +499,7 @@ impl Db {
 
     /// Push a file to the collection.
     #[inline]
-    pub(crate) fn push_file(&mut self, file: Link) -> FileId {
+    pub(crate) fn push_file(&mut self, file: PathBuf) -> FileId {
         let id = FileId(self.files.len());
         self.files.push(file);
         id
@@ -647,16 +594,13 @@ impl Db {
     /// Convert an in-place source path to a regular filesystem path.
     pub(crate) fn to_path(&self, source: &Source) -> Result<PathBuf> {
         match source {
-            Source::File { file } => {
-                let file = self.file(*file)?;
-                Ok(file.path().to_owned())
-            }
+            Source::File { file } => Ok(self.file(*file)?.to_owned()),
             Source::Archive { archive, path } => {
                 let archive = self
                     .archive(*archive)
                     .context(Message::NoArchiveDirectory)?;
 
-                let mut to_path = archive.path.path().to_owned();
+                let mut to_path = archive.path.clone();
 
                 to_path.pop();
 
@@ -717,24 +661,6 @@ impl Db {
             Source::File { file } => Ok(self.file(*file)?.extension().and_then(|s| s.to_str())),
             Source::Archive { path, .. } => Ok(path.extension()),
         }
-    }
-
-    /// Dump source information.
-    pub(crate) fn dump(&self, o: &mut Out<'_>, source: &Source) -> Result<()> {
-        match source {
-            Source::File { file } => {
-                let file = self.file(*file)?;
-                o.link("from", file)?;
-            }
-            Source::Archive { archive, path } => {
-                let archive = self.archive(*archive)?;
-                o.link(archive.kind, &archive.path)?;
-                let mut o = o.indent(1);
-                blank!(o, "/{path}");
-            }
-        }
-
-        Ok(())
     }
 
     /// Describe a source in one line.

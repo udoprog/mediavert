@@ -1,29 +1,26 @@
-use core::cell::Cell;
+use core::fmt::{self, Write as _};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::thread;
 
 use clap::Parser;
-use relative_path::RelativePath;
-use termcolor::{ColorChoice, StandardStream};
+use fanfare::{Data, Diagnostic, Exit, List, Scope, Text};
 
 use crate::bitrates::Bitrates;
 use crate::condition::{Condition, FromCondition, ToCondition};
-use crate::config::{ArchiveId, Config, Db, Source};
+use crate::config::{Config, Db, Source};
 use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
-use crate::link::MaybeLink;
-use crate::out::{Colors, Out, blank, error, info, warn};
+use crate::meta::Meta;
 use crate::set_bit_rate::SetBitRate;
 use crate::shell::{self, FormatCommand};
-use crate::tasks::{
-    Exists, MatchingConversion, TaskKind, Tasks, TransferKind, Trash, TrashWhat, Unsupported,
-};
+use crate::tasks::{Exists, Task, TaskKind, Tasks, TransferKind, Trash, Unsupported};
 
 const PART: &str = "part";
 
@@ -34,9 +31,6 @@ pub struct Audiovert {
     /// the destination file also exists.
     #[arg(short = 'f', long)]
     force: bool,
-    /// If set, enables verbose output.
-    #[arg(short = 'v', long)]
-    verbose: bool,
     /// Directory that source files are moved to by `--trash-source`. Existing
     /// files in it are never overwritten, a clash gives `name (1).ext`
     /// [default: ~/trash, or ~/Trash if that exists].
@@ -66,7 +60,7 @@ pub struct Audiovert {
     #[arg(short = 'c', long)]
     conversion: Vec<Condition>,
     /// If set, performs a dry run without making any changes. This also implies
-    /// verbose.
+    /// `--verbose`.
     #[arg(short = 'D', long)]
     dry_run: bool,
     /// If set, continues processing files even if errors are encountered.
@@ -128,13 +122,17 @@ pub struct Audiovert {
     paths: Vec<PathBuf>,
 }
 
-/// Entry for `audiovert`.
+impl Audiovert {
+    /// Tests if this is a dry run, which is to be shown as with `--verbose`.
+    pub fn is_dry_run(&self) -> bool {
+        self.dry_run
+    }
+}
+
+/// Entry for `audiovert`, reporting what it does to `scope`.
 ///
 /// See [`crate`] documentation.
-pub fn entry(opts: &Audiovert) -> Result<()> {
-    // Current indentation level for output.
-    let indent = Cell::new(0);
-
+pub fn entry(scope: &Scope, opts: &Audiovert) -> Result<()> {
     // Collection of bitrates.
     let mut bitrates = Bitrates::default();
 
@@ -207,7 +205,6 @@ pub fn entry(opts: &Audiovert) -> Result<()> {
         to_dir: opts.to.clone(),
         trash_source: opts.trash_source,
         trash,
-        verbose: opts.verbose || opts.dry_run,
     };
 
     if config.paths.is_empty() {
@@ -226,420 +223,29 @@ pub fn entry(opts: &Audiovert) -> Result<()> {
         });
     }
 
-    let cols = Colors::new();
-
-    let o = StandardStream::stdout(ColorChoice::Auto);
-    let mut o = o.lock();
-    let mut o = Out::new(&indent, &cols, &mut o);
-    run(&mut o, &config)
+    run(scope, &config)
 }
 
-fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
+fn run(scope: &Scope, config: &Config) -> Result<()> {
     let mut tasks = Tasks::new();
-    config.populate(&mut tasks)?;
 
-    for Unsupported { source, ext } in tasks.unsupported.drain(..) {
-        warn!(o, "Unsupported extension: {ext}");
-        let mut o = o.indent(1);
-        tasks.db.dump(&mut o, &source)?;
+    let errors = scope.step("scanning").run(|scope| {
+        config.populate(scope, &mut tasks)?;
+        report(scope, config, &mut tasks)
+    })?;
+
+    if errors > 0 && !config.keep_going {
+        scope.hint("pass `--keep-going` to skip them and go on with the rest");
+        return Err(Error::from(Message::AbortingDueToErrors(errors)));
     }
 
-    if config.verbose {
-        for Exists { source, path } in tasks.already_exists.drain(..) {
-            warn!(o, "already exists (--force to remove):");
-            let mut o = o.indent(1);
-            tasks.db.dump(&mut o, &source)?;
-            o.link("to", &path)?;
-        }
-    }
-
-    for e in &tasks.errors {
-        error!(o, "Error:");
-        let mut o = o.indent(1);
-        tasks.db.dump(&mut o, &e.source)?;
-
-        for m in &e.messages {
-            error!(o, "{m}");
-        }
-
-        if config.meta_dump_error
-            && let Some(m) = tasks.meta.get(&e.source)
-        {
-            let mut o = o.indent(1);
-            m.dump(&mut o)?;
-        }
-    }
-
-    if config.meta_dump {
-        for task in &tasks.tasks {
-            tasks.db.dump(o, &task.source)?;
-
-            if let Some(m) = tasks.meta.get(&task.source) {
-                info!(o, "Meta:");
-                let mut o = o.indent(1);
-                m.dump(&mut o)?;
-            } else {
-                info!(o, "Meta: <none>");
-            }
-        }
-    }
-
-    if !tasks.errors.is_empty() && !config.keep_going {
-        return Err(Error::from(Message::AbortingDueToErrors));
-    }
-
-    if config.verbose {
-        for MatchingConversion {
-            source,
-            from,
-            to_formats,
-        } in tasks.matching_conversions.drain(..)
-        {
-            let to_formats = to_formats
-                .iter()
-                .map(|f| f.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            info!(o, "Found matching conversions: {from} -> {to_formats}");
-            let mut o = o.indent(1);
-            tasks.db.dump(&mut o, &source)?;
-        }
-    }
-
-    let total = tasks.tasks.len();
-    let mut failed = HashSet::new();
-
-    for c in &mut tasks.tasks {
-        if c.is_completed() {
-            continue;
-        }
-
-        info!(
-            o,
-            "Task #{}/#{total}: {}",
-            c.index.saturating_add(1),
-            c.kind
-        );
-        let mut o = o.indent(1);
-
-        tasks.db.dump(&mut o, &c.source)?;
-        o.link("to", &c.to_path)?;
-
-        for (reason, path) in c.pre_remove.drain(..) {
-            info!(o, "removing {reason}");
-            let mut o = o.indent(1);
-
-            if config.verbose {
-                blank!(o, "rm {}", shell::path(&path));
-            } else {
-                blank!(o, "rm <to>.{}", config.part_ext);
-            }
-
-            if !config.dry_run
-                && let Err(e) = fs::remove_file(&path)
-            {
-                error!(o, "{e}");
-                failed.insert(c.index);
-            }
-        }
-
-        match c.kind {
-            TaskKind::Convert {
-                ref part_path,
-                to,
-                ref mut converted,
-                ref mut tagged,
-                ..
-            } => {
-                if !*converted {
-                    let (argument, archive) = match &c.source {
-                        Source::File { file } => {
-                            let file = tasks.db.file(*file)?;
-                            (file.as_os_str(), None)
-                        }
-                        Source::Archive { archive, path } => {
-                            (OsStr::new("pipe:"), Some((*archive, path)))
-                        }
-                    };
-
-                    let mut command = Command::new(&config.ffmpeg);
-                    command.args(["-hide_banner", "-loglevel", "error"]);
-
-                    // Keeps ffmpeg off the terminal; archive sources are piped through stdin.
-                    if archive.is_none() {
-                        command.arg("-nostdin");
-                    }
-
-                    command.args([OsStr::new("-i"), argument]);
-
-                    if !config.meta_internal {
-                        command.args(["-map_metadata", "0"]);
-                    }
-
-                    to.bitrate(config, &mut command);
-                    command.args(["-f", to.ffmpeg_format()]);
-                    command.arg(part_path);
-
-                    let mut f = FormatCommand::new(&command);
-
-                    if !config.verbose {
-                        f.replace(config.ffmpeg.as_os_str(), "<ffmpeg>");
-
-                        if archive.is_none() {
-                            f.replace(argument, "<from>");
-                        }
-
-                        f.replace(part_path.as_os_str(), format!("<to>.{}", config.part_ext));
-                    }
-
-                    if !config.make_dir(&mut o, "partial", part_path)? {
-                        continue;
-                    }
-
-                    {
-                        blank!(o, "{f}");
-                        let mut o = o.indent(1);
-
-                        if !config.dry_run {
-                            let status = if let Some((archive, path)) = archive {
-                                command.stdin(Stdio::piped());
-                                write_source_to_stdin(&mut command, &tasks.db, archive, path)
-                                    .map_err(|e| format!("{e:#}"))
-                            } else {
-                                command
-                                    .status()
-                                    .map_err(|e| format!("{}: {e}", shell::path(&config.ffmpeg)))
-                            };
-
-                            let status = match status {
-                                Ok(status) => status,
-                                Err(e) => {
-                                    error!(o, "{e}");
-                                    discard_part(&mut o, config, part_path)?;
-                                    continue;
-                                }
-                            };
-
-                            *converted = status.success();
-
-                            if !*converted {
-                                error!(o, "ffmpeg failed: {status}");
-                                let mut o = o.indent(1);
-                                tasks.db.dump(&mut o, &c.source)?;
-                                discard_part(&mut o, config, part_path)?;
-                                continue;
-                            }
-                        } else {
-                            *converted = true;
-                        }
-
-                        if !config.meta_internal {
-                            *tagged = true;
-                        }
-                    }
-
-                    if !*tagged {
-                        if let Some(meta) = tasks.meta.get(&c.source) {
-                            blank!(o, "tag <to>.{} ({} tags)", config.part_ext, meta.len());
-
-                            if !config.dry_run {
-                                if let Err(e) = meta.tag_file(to, part_path) {
-                                    error!(o, "{e:#}");
-                                    discard_part(&mut o, config, part_path)?;
-                                } else {
-                                    *tagged = true;
-                                }
-                            } else {
-                                *tagged = true;
-                            }
-                        } else {
-                            blank!(o, "tag <to>.{} (no tags)", config.part_ext);
-                            *tagged = true;
-                        }
-                    }
-
-                    if *converted && *tagged && !c.moved {
-                        if !config.make_dir(&mut o, "rename", &c.to_path)? {
-                            continue;
-                        }
-
-                        blank!(o, "mv <to>.{} <to>", config.part_ext);
-                        let mut o = o.indent(1);
-
-                        if config.verbose {
-                            o.link("from", part_path)?;
-                            o.link("to", &c.to_path)?;
-                        }
-
-                        if !config.dry_run {
-                            if let Err(e) = fs::rename(part_path, &c.to_path) {
-                                error!(o, "{e}");
-                                discard_part(&mut o, config, part_path)?;
-                            } else {
-                                c.moved = true;
-                            }
-                        } else {
-                            c.moved = true;
-                        }
-                    }
-                }
-            }
-            TaskKind::Transfer { kind } => {
-                if !c.moved {
-                    if !config.make_dir(&mut o, kind, &c.to_path)? {
-                        continue;
-                    }
-
-                    if config.verbose {
-                        tasks.db.dump(&mut o, &c.source)?;
-                        o.link("to", &c.to_path)?;
-                    } else {
-                        blank!(o, "{} <from> <to>", kind.symbolic_command());
-                    }
-
-                    if !config.dry_run {
-                        let result = tasks.db.move_to(&c.source, &c.to_path, kind);
-
-                        if let Err(e) = result {
-                            error!(o, "{e:#}");
-                        } else {
-                            c.moved = true;
-                        }
-                    } else {
-                        c.moved = true;
-                    }
-                }
-            }
-        }
-    }
-
-    failed.extend(
-        tasks
-            .tasks
-            .iter()
-            .filter(|c| !c.is_completed())
-            .map(|c| c.index),
-    );
-
-    let mut n = 0u32;
-
-    // A source is trashed once, and only if every task reading it completed.
-    // Trashing is meaningless for a source that was moved away.
-    let mut sources = Vec::new();
-    let mut trashable = HashMap::new();
-
-    if config.trash_source {
-        for c in &tasks.tasks {
-            let Source::File { file } = c.source else {
-                continue;
-            };
-
-            let ok = c.is_completed()
-                && !matches!(
-                    c.kind,
-                    TaskKind::Transfer {
-                        kind: TransferKind::Move
-                    }
-                );
-
-            trashable
-                .entry(file)
-                .and_modify(|e: &mut bool| *e &= ok)
-                .or_insert_with(|| {
-                    sources.push(file);
-                    ok
-                });
-        }
-    }
-
-    for file in sources {
-        if !trashable[&file] || tasks.keep_files.contains(&file) {
-            continue;
-        }
-
-        let path = tasks.db.file(file)?;
-
-        let new;
-
-        let file_name = match path.file_name() {
-            Some(name) => name,
-            None => {
-                new = OsString::from(format!("file{}", n));
-                n += 1;
-                &new
-            }
-        };
-
-        tasks.to_trash.push(Trash {
-            what: TrashWhat::SourceFile,
-            path: path.clone(),
-            name: file_name.to_owned(),
-        });
-    }
-
-    // Ensure trash directory exists.
-    if !tasks.to_trash.is_empty() && !config.trash.is_dir() {
-        info!(o, "Creating trash directory");
-
-        let mut o = o.indent(1);
-
-        blank!(o, "path: {}", shell::path(&config.trash));
-
-        if !config.dry_run
-            && let Err(e) = fs::create_dir_all(&config.trash)
-        {
-            error!(o, "{e}");
-        }
-    }
-
-    let trash_total = tasks.to_trash.len();
-    let mut trash_failed = 0usize;
-    let mut trashed = HashSet::new();
-    let mut taken = HashSet::new();
-
-    // Move files to trash.
-    for Trash { what, path, name } in tasks.to_trash.drain(..) {
-        let mut index = 0;
-        let mut trash_path = free_trash_path(&config.trash, &name, &mut index, &taken);
-
-        info!(o, "Trashing {what}");
-        let mut o = o.indent(1);
-        o.link("from", &path)?;
-
-        let result = if config.dry_run {
-            Ok(())
-        } else {
-            move_to_trash(
-                &path,
-                &config.trash,
-                &name,
-                &mut index,
-                &taken,
-                &mut trash_path,
-            )
-        };
-
-        o.link("to", &MaybeLink::new(trash_path.clone()))?;
-        taken.insert(trash_path);
-
-        match result {
-            Ok(()) => {
-                trashed.insert(path.to_path_buf());
-            }
-            Err(e) => {
-                error!(o, "{e:#}");
-                trash_failed += 1;
-            }
-        }
-    }
-
-    remove_empty_dirs(o, config, trashed)?;
+    let (failed, total) = write(scope, config, &mut tasks)?;
+    let (trash_failed, trash_total) = trash(scope, config, &tasks)?;
 
     let mut failures = Vec::new();
 
-    if !failed.is_empty() {
-        failures.push(format!("{} of {total} tasks failed", failed.len()));
+    if failed > 0 {
+        failures.push(format!("{failed} of {total} tasks failed"));
     }
 
     if trash_failed > 0 {
@@ -655,23 +261,509 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Moves `from` into the trash without ever replacing an existing file, by
-/// hard-linking it to the first free name and then removing the source.
-/// Removes the partial file of a failed conversion, reporting if that fails.
-fn discard_part(o: &mut Out<'_>, config: &Config, part_path: &Path) -> Result<()> {
-    if config.dry_run {
+/// Reports what scanning found, and returns how many sources could not be
+/// planned.
+fn report(scope: &Scope, config: &Config, tasks: &mut Tasks) -> Result<usize> {
+    for Unsupported { source, ext } in tasks.unsupported.drain(..) {
+        let diagnostic = Diagnostic::warning(format_args!("Unsupported extension `{ext}`"));
+        scope.emit(diagnostic.file(tasks.db.describe(&source)?));
+    }
+
+    for e in &tasks.errors {
+        let mut diagnostic = Diagnostic::error(&e.message).file(tasks.db.describe(&e.source)?);
+
+        for note in &e.notes {
+            diagnostic = diagnostic.note(note);
+        }
+
+        if config.meta_dump_error
+            && let Some(meta) = tasks.meta.get(&e.source)
+        {
+            let mut dump = String::new();
+            meta.dump(&mut dump, "");
+            diagnostic = diagnostic.note(dump.trim_end());
+        } else if let Some(hint) = e.hint {
+            diagnostic = diagnostic.hint(hint);
+        }
+
+        scope.emit(diagnostic);
+    }
+
+    if !tasks.already_exists.is_empty() {
+        let mut exists = String::new();
+
+        for Exists { source, path } in &tasks.already_exists {
+            let source = tasks.db.describe(source)?;
+            _ = writeln!(exists, "{} exists (from {source})", shell::path(path));
+        }
+
+        scope.output(exists);
+    }
+
+    if config.meta_dump {
+        let mut dump = String::new();
+
+        for task in &tasks.tasks {
+            _ = writeln!(dump, "{}", tasks.db.describe(&task.source)?);
+
+            match tasks.meta.get(&task.source) {
+                Some(meta) => meta.dump(&mut dump, "  "),
+                None => dump.push_str("  no tags\n"),
+            }
+        }
+
+        scope.print(Data::new(dump));
+    }
+
+    let pending = tasks.tasks.iter().filter(|t| !t.completed).count();
+    let mut result = format!("{pending} {}", plural(pending, "task"));
+
+    match tasks.already_exists.len() {
+        0 => {}
+        1 => result.push_str(", 1 already exists"),
+        n => _ = write!(result, ", {n} already exist"),
+    }
+
+    scope.result(result);
+    Ok(tasks.errors.len())
+}
+
+/// Runs each task which is left to do as a task of its own, and returns how
+/// many of how many failed.
+fn write(scope: &Scope, config: &Config, tasks: &mut Tasks) -> Result<(usize, usize)> {
+    let pending = tasks.tasks.iter().filter(|t| !t.completed).count();
+
+    if pending == 0 {
+        return Ok((0, 0));
+    }
+
+    let name = if config.dry_run {
+        "writing (dry run)"
+    } else {
+        "writing"
+    };
+
+    let group = scope.group(name, pending);
+    let mut failed = 0usize;
+
+    for task in &mut tasks.tasks {
+        if task.completed {
+            continue;
+        }
+
+        if scope.interrupt().is_set() {
+            return Err(Error::from(Message::Interrupted));
+        }
+
+        let result = group
+            .task(task_name(config, &task.to_path))
+            .run(|scope| run_task(scope, config, &tasks.db, &tasks.meta, task));
+
+        if result.is_ok() {
+            task.completed = true;
+        } else {
+            failed = failed.saturating_add(1);
+        }
+    }
+
+    Ok((failed, pending))
+}
+
+/// Names a task after its destination, relative to `--to` when it is in it.
+fn task_name<'a>(config: &Config, to_path: &'a Path) -> impl fmt::Display + 'a {
+    let path = config
+        .to_dir
+        .as_deref()
+        .and_then(|to_dir| to_path.strip_prefix(to_dir).ok())
+        .unwrap_or(to_path);
+
+    shell::path(path)
+}
+
+fn run_task(
+    scope: &Scope,
+    config: &Config,
+    db: &Db,
+    meta: &HashMap<Source, Meta>,
+    task: &Task,
+) -> Result<()> {
+    let source = db.describe(&task.source)?;
+    scope.activity(&source);
+
+    for (what, path) in &task.pre_remove {
+        scope
+            .step(format_args!("removing {what}"))
+            .run(|scope| -> Result<()> {
+                scope.result(shell::path(path));
+
+                if config.dry_run {
+                    return Ok(());
+                }
+
+                fs::remove_file(path).with_context(|| Message::RemovingFile(path.clone()))
+            })?;
+    }
+
+    if task.exists {
+        scope.result("already exists");
         return Ok(());
+    }
+
+    make_dir(scope, config, &task.to_path)?;
+
+    match &task.kind {
+        TaskKind::Convert { part_path, to } => {
+            let result = convert(scope, config, db, meta, task, part_path, *to);
+
+            if result.is_err() {
+                discard_part(scope, config, part_path);
+            }
+
+            result?;
+            scope.result(format_args!("converted from {source}"));
+        }
+        TaskKind::Transfer { kind } => {
+            if !config.dry_run {
+                db.move_to(&task.source, &task.to_path, *kind)?;
+            }
+
+            scope.result(format_args!("{kind} from {source}"));
+        }
+    }
+
+    let mut list = List::default();
+    list.push(Text::new().path(shell::path(&task.to_path).to_string()));
+    scope.print(list);
+    Ok(())
+}
+
+/// Converts the source of `task` into `part_path`, tags it if that is not
+/// left to ffmpeg, and renames it to the destination.
+fn convert(
+    scope: &Scope,
+    config: &Config,
+    db: &Db,
+    meta: &HashMap<Source, Meta>,
+    task: &Task,
+    part_path: &Path,
+    to: Format,
+) -> Result<()> {
+    scope
+        .step("ffmpeg")
+        .run(|scope| ffmpeg(scope, config, db, &task.source, part_path, to))?;
+
+    if config.meta_internal {
+        let step = scope.step("tagging");
+
+        match meta.get(&task.source) {
+            Some(meta) => step.run(|scope| -> Result<()> {
+                if !config.dry_run {
+                    meta.tag_file(to, part_path)?;
+                }
+
+                scope.result(format_args!("{} tags", meta.len()));
+                Ok(())
+            })?,
+            None => step.skip("no tags"),
+        }
+    }
+
+    scope.step("renaming").run(|_| -> Result<()> {
+        if config.dry_run {
+            return Ok(());
+        }
+
+        fs::rename(part_path, &task.to_path)
+            .with_context(|| Message::RenamingFile(part_path.to_owned()))
+    })
+}
+
+fn ffmpeg(
+    scope: &Scope,
+    config: &Config,
+    db: &Db,
+    source: &Source,
+    part_path: &Path,
+    to: Format,
+) -> Result<()> {
+    let (input, archive) = match source {
+        Source::File { file } => (db.file(*file)?.as_os_str(), None),
+        Source::Archive { archive, path } => (OsStr::new("pipe:"), Some((*archive, path))),
+    };
+
+    let mut command = Command::new(&config.ffmpeg);
+    command.args(["-hide_banner", "-loglevel", "error"]);
+
+    // Archive sources are piped through stdin, which ffmpeg otherwise reads
+    // commands from.
+    if archive.is_none() {
+        command.arg("-nostdin");
+    }
+
+    command.args([OsStr::new("-i"), input]);
+
+    if !config.meta_internal {
+        command.args(["-map_metadata", "0"]);
+    }
+
+    to.bitrate(config, &mut command);
+    command.args(["-f", to.ffmpeg_format()]);
+    command.arg(part_path);
+
+    if config.dry_run {
+        scope.output(format!("{}\n", FormatCommand(&command)));
+        return Ok(());
+    }
+
+    let contents = match archive {
+        Some((archive, path)) => Some(
+            db.archive_contents(archive, path)
+                .context(Message::ReadingSourceContents)?,
+        ),
+        None => None,
+    };
+
+    let process = scope
+        .program(command.get_program(), command.get_args())
+        .start();
+
+    let (output, written) = run_command(&mut command, contents.as_deref())
+        .with_context(|| Message::Running(config.ffmpeg.clone()))?;
+
+    process.output(&output.stdout);
+    process.output(&output.stderr);
+    process.end(exit(output.status));
+
+    if !output.status.success() {
+        return Err(Error::from(Message::FfmpegFailed(output.status)));
+    }
+
+    // A process which exits early breaks the pipe, so this only matters if it
+    // succeeded.
+    written.context(Message::WritingStdin)?;
+    Ok(())
+}
+
+/// Runs `command` with what it prints captured, writing `input` to its stdin
+/// if there is any. Also returns how writing the input went.
+fn run_command(
+    command: &mut Command,
+    input: Option<&[u8]>,
+) -> io::Result<(Output, io::Result<()>)> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let Some(input) = input else {
+        let output = command.stdin(Stdio::null()).output()?;
+        return Ok((output, Ok(())));
+    };
+
+    command.stdin(Stdio::piped());
+    let mut child = command.spawn()?;
+    let stdin = child.stdin.take();
+
+    thread::scope(|threads| {
+        let writer = threads.spawn(move || match stdin {
+            Some(mut stdin) => stdin.write_all(input),
+            None => Err(io::Error::other("stdin is not piped")),
+        });
+
+        let output = child.wait_with_output()?;
+
+        let written = writer
+            .join()
+            .unwrap_or_else(|_| Err(io::Error::other("writing panicked")));
+
+        Ok((output, written))
+    })
+}
+
+fn exit(status: ExitStatus) -> Exit {
+    if let Some(code) = status.code() {
+        return Exit::Code(code);
+    }
+
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return Exit::Signal(signal);
+    }
+
+    Exit::Unknown
+}
+
+/// Creates the directory `path` is to be written to, unless it exists.
+fn make_dir(scope: &Scope, config: &Config, path: &Path) -> Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+
+    if parent.components().next().is_none() || parent.is_dir() {
+        return Ok(());
+    }
+
+    scope.step("creating directory").run(|scope| -> Result<()> {
+        scope.result(shell::path(parent));
+
+        if config.dry_run {
+            return Ok(());
+        }
+
+        fs::create_dir_all(parent).with_context(|| Message::CreatingDirectory(parent.to_owned()))
+    })
+}
+
+/// Removes the partial file of a failed conversion, warning if that fails.
+fn discard_part(scope: &Scope, config: &Config, part_path: &Path) {
+    if config.dry_run {
+        return;
     }
 
     if let Err(e) = fs::remove_file(part_path)
         && e.kind() != io::ErrorKind::NotFound
     {
-        error!(o, "removing {}: {e}", shell::path(part_path));
+        scope.warning(format_args!(
+            "Cannot remove {}: {e}",
+            shell::path(part_path)
+        ));
     }
-
-    Ok(())
 }
 
+/// Moves the sources of completed tasks to the trash with `--trash-source`,
+/// and returns how many of how many could not be.
+fn trash(scope: &Scope, config: &Config, tasks: &Tasks) -> Result<(usize, usize)> {
+    if !config.trash_source {
+        return Ok((0, 0));
+    }
+
+    // A source is trashed once, and only if every task reading it completed.
+    // Trashing is meaningless for a source that was moved away.
+    let mut sources = Vec::new();
+    let mut trashable = HashMap::new();
+
+    for task in &tasks.tasks {
+        let Source::File { file } = task.source else {
+            continue;
+        };
+
+        let ok = task.completed
+            && !matches!(
+                task.kind,
+                TaskKind::Transfer {
+                    kind: TransferKind::Move
+                }
+            );
+
+        trashable
+            .entry(file)
+            .and_modify(|e: &mut bool| *e &= ok)
+            .or_insert_with(|| {
+                sources.push(file);
+                ok
+            });
+    }
+
+    let mut to_trash = Vec::new();
+    let mut n = 0u32;
+
+    for file in sources {
+        if trashable.get(&file) != Some(&true) || tasks.keep_files.contains(&file) {
+            continue;
+        }
+
+        let path = tasks.db.file(file)?;
+
+        let name = match path.file_name() {
+            Some(name) => name.to_owned(),
+            None => {
+                let name = OsString::from(format!("file{n}"));
+                n = n.wrapping_add(1);
+                name
+            }
+        };
+
+        to_trash.push(Trash {
+            path: path.to_owned(),
+            name,
+        });
+    }
+
+    if to_trash.is_empty() {
+        return Ok((0, 0));
+    }
+
+    if !config.trash.is_dir() {
+        scope
+            .step("creating trash directory")
+            .run(|scope| -> Result<()> {
+                scope.result(shell::path(&config.trash));
+
+                if config.dry_run {
+                    return Ok(());
+                }
+
+                fs::create_dir_all(&config.trash)
+                    .with_context(|| Message::CreatingDirectory(config.trash.clone()))
+            })?;
+    }
+
+    let name = if config.dry_run {
+        "trashing (dry run)"
+    } else {
+        "trashing"
+    };
+
+    let total = to_trash.len();
+    let group = scope.group(name, total);
+    let mut failed = 0usize;
+    let mut trashed = HashSet::new();
+    let mut taken = HashSet::new();
+
+    for Trash { path, name } in to_trash {
+        if scope.interrupt().is_set() {
+            return Err(Error::from(Message::Interrupted));
+        }
+
+        let mut index = 0;
+        let mut trash_path = free_trash_path(&config.trash, &name, &mut index, &taken);
+
+        let result = group.task(shell::path(&path)).run(|scope| -> Result<()> {
+            if !config.dry_run {
+                move_to_trash(
+                    &path,
+                    &config.trash,
+                    &name,
+                    &mut index,
+                    &taken,
+                    &mut trash_path,
+                )?;
+            }
+
+            scope.result(format_args!("to {}", shell::path(&trash_path)));
+            Ok(())
+        });
+
+        taken.insert(trash_path);
+
+        if result.is_ok() {
+            trashed.insert(path);
+        } else {
+            failed = failed.saturating_add(1);
+        }
+    }
+
+    remove_empty_dirs(scope, config, trashed);
+    Ok((failed, total))
+}
+
+fn plural(count: usize, word: &str) -> String {
+    if count == 1 {
+        word.to_owned()
+    } else {
+        format!("{word}s")
+    }
+}
+
+/// Moves `from` into the trash without ever replacing an existing file, by
+/// hard-linking it to the first free name and then removing the source.
 fn move_to_trash(
     from: &Path,
     trash: &Path,
@@ -740,7 +832,7 @@ fn free_trash_path(
 ///
 /// In a dry run `gone` still exists on disk, so a directory counts as empty
 /// when everything in it is planned to go.
-fn remove_empty_dirs(o: &mut Out<'_>, config: &Config, mut gone: HashSet<PathBuf>) -> Result<()> {
+fn remove_empty_dirs(scope: &Scope, config: &Config, mut gone: HashSet<PathBuf>) {
     let roots = config
         .paths
         .iter()
@@ -783,22 +875,25 @@ fn remove_empty_dirs(o: &mut Out<'_>, config: &Config, mut gone: HashSet<PathBuf
                 continue;
             }
 
-            info!(o, "Removing empty directory");
-            let mut o = o.indent(1);
-            blank!(o, "path: {}", shell::path(&dir));
-
-            if !config.dry_run
-                && let Err(e) = fs::remove_dir(&dir)
-            {
-                error!(o, "{e}");
+            if config.dry_run {
+                scope.note(format_args!(
+                    "would remove empty directory {}",
+                    shell::path(&dir)
+                ));
+            } else if let Err(e) = fs::remove_dir(&dir) {
+                let dir = shell::path(&dir);
+                scope.warning(format_args!("Cannot remove empty directory {dir}: {e}"));
                 continue;
+            } else {
+                scope.note(format_args!(
+                    "removed empty directory {}",
+                    shell::path(&dir)
+                ));
             }
 
             gone.insert(dir);
         }
     }
-
-    Ok(())
 }
 
 /// Tests if `path` is a directory with nothing in it other than `gone`.
@@ -820,31 +915,141 @@ fn is_empty_dir(path: &Path, gone: &HashSet<PathBuf>) -> bool {
     true
 }
 
-fn write_source_to_stdin(
-    command: &mut Command,
-    archives: &Db,
-    archive: ArchiveId,
-    path: &RelativePath,
-) -> Result<ExitStatus> {
-    let contents = archives
-        .archive_contents(archive, path)
-        .context(Message::ReadingSourceContents)?;
-    let mut child = command.spawn().context(Message::SpawningProcess)?;
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
 
-    let written = match child.stdin.take() {
-        Some(mut stdin) => stdin
-            .write_all(&contents)
-            .and_then(|()| stdin.flush())
-            .context(Message::WritingStdin),
-        None => Err(Error::from(Message::MissingStdin)),
-    };
+    use fanfare::Severity;
+    use fanfare::testing::Recorder;
 
-    let status = child.wait().context(Message::WaitingForProcess)?;
+    use crate::bitrates::Bitrates;
+    use crate::config::{Config, Source};
+    use crate::format::Format;
+    use crate::tasks::{Exists, PathError, Task, TaskKind, Tasks, TransferKind, Unsupported};
 
-    // A process which exits early breaks the pipe, its status says why.
-    if status.success() {
-        written?;
+    use super::{report, task_name};
+
+    fn config() -> Config {
+        Config {
+            bitrates: Bitrates::default(),
+            conversion: Vec::new(),
+            dry_run: false,
+            ffmpeg: PathBuf::from("ffmpeg"),
+            force: false,
+            forced_bitrates: Default::default(),
+            keep_going: false,
+            meta_dump_error: false,
+            meta_dump: false,
+            meta_internal: false,
+            meta: true,
+            part_ext: String::from("part"),
+            paths: vec![PathBuf::from("in")],
+            r#move: false,
+            to_dir: Some(PathBuf::from("out")),
+            trash_source: false,
+            trash: PathBuf::from("trash"),
+        }
     }
 
-    Ok(status)
+    fn file(tasks: &mut Tasks, path: &str) -> Source {
+        Source::File {
+            file: tasks.db.push_file(PathBuf::from(path)),
+        }
+    }
+
+    #[test]
+    fn findings_are_diagnostics() {
+        let config = config();
+        let mut tasks = Tasks::new();
+
+        let source = file(&mut tasks, "in/cover.jpg");
+
+        tasks.unsupported.push(Unsupported {
+            source,
+            ext: String::from("jpg"),
+        });
+
+        let source = file(&mut tasks, "in/b.flac");
+
+        tasks.errors.push(PathError {
+            notes: vec![String::from("missing year")],
+            hint: Some("pass `--meta-dump-error` to see the tags it has"),
+            ..PathError::new(source, "Missing tags which are needed by `--meta`")
+        });
+
+        let source = file(&mut tasks, "in/c.flac");
+
+        tasks.tasks.push(Task {
+            kind: TaskKind::Convert {
+                part_path: PathBuf::from("out/c.mp3.part"),
+                to: Format::Mp3,
+            },
+            source,
+            to_path: PathBuf::from("out/c.mp3"),
+            exists: false,
+            completed: false,
+            pre_remove: Vec::new(),
+        });
+
+        let source = file(&mut tasks, "in/d.mp3");
+
+        tasks.tasks.push(Task {
+            kind: TaskKind::Transfer {
+                kind: TransferKind::Link,
+            },
+            source: source.clone(),
+            to_path: PathBuf::from("out/d.mp3"),
+            exists: true,
+            completed: true,
+            pre_remove: Vec::new(),
+        });
+
+        tasks.already_exists.push(Exists {
+            source,
+            path: PathBuf::from("out/d.mp3"),
+        });
+
+        let recorder = Recorder::new();
+
+        let errors = recorder
+            .step("scanning")
+            .run(|scope| report(scope, &config, &mut tasks))
+            .unwrap();
+
+        let described = recorder.end();
+        assert_eq!(errors, 1);
+
+        let scanning = described.task("scanning");
+        assert_eq!(scanning.result(), Some("1 task, 1 already exists"));
+        assert_eq!(scanning.output(), b"out/d.mp3 exists (from in/d.mp3)\n");
+
+        let diagnostics = described.diagnostics();
+        assert_eq!(diagnostics.len(), 2);
+
+        assert_eq!(diagnostics[0].severity(), Severity::Warning);
+        assert_eq!(diagnostics[0].message(), "Unsupported extension `jpg`");
+        assert_eq!(diagnostics[0].file(), Some("in/cover.jpg"));
+
+        assert_eq!(diagnostics[1].severity(), Severity::Error);
+        assert_eq!(
+            diagnostics[1].message(),
+            "Missing tags which are needed by `--meta`"
+        );
+        assert_eq!(diagnostics[1].file(), Some("in/b.flac"));
+        assert_eq!(diagnostics[1].notes(), ["missing year"]);
+        assert_eq!(
+            diagnostics[1].hints(),
+            ["pass `--meta-dump-error` to see the tags it has"]
+        );
+    }
+
+    #[test]
+    fn tasks_are_named_inside_of_to() {
+        let mut config = config();
+        let path = Path::new("out/Artist/a.mp3");
+        assert_eq!(task_name(&config, path).to_string(), "Artist/a.mp3");
+
+        config.to_dir = None;
+        assert_eq!(task_name(&config, path).to_string(), "out/Artist/a.mp3");
+    }
 }

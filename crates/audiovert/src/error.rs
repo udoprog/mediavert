@@ -1,7 +1,6 @@
-use core::fmt;
-
 use std::io;
 use std::path::PathBuf;
+use std::process::ExitStatus;
 
 use relative_path::RelativePathBuf;
 
@@ -19,72 +18,14 @@ pub struct Error {
     source: Option<Box<Source>>,
 }
 
-impl Error {
-    /// Format the error with its causes, one per line.
-    pub fn report(&self) -> impl fmt::Display + '_ {
-        Report(self)
-    }
-}
-
-/// Formats an error as `Error: message` followed by its numbered causes.
-pub(crate) struct Report<'a>(pub(crate) &'a (dyn std::error::Error + 'static));
-
-impl fmt::Display for Report<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Error: {}", self.0)?;
-
-        let mut causes = Vec::new();
-        let mut current = self.0.source();
-
-        while let Some(cause) = current {
-            causes.push(cause);
-            current = cause.source();
-        }
-
-        if causes.is_empty() {
-            return Ok(());
-        }
-
-        write!(f, "\n\nCaused by:")?;
-
-        if let [cause] = &causes[..] {
-            return write_cause(f, "    ", cause);
-        }
-
-        for (index, cause) in causes.iter().enumerate() {
-            write_cause(f, &format!("    {index}: "), cause)?;
-        }
-
-        Ok(())
-    }
-}
-
-/// Writes a cause after `prefix`, aligning any further lines with its first.
-fn write_cause(f: &mut fmt::Formatter<'_>, prefix: &str, cause: &dyn fmt::Display) -> fmt::Result {
-    let text = cause.to_string();
-    let mut lines = text.lines();
-
-    write!(f, "\n{prefix}{}", lines.next().unwrap_or_default())?;
-
-    for line in lines {
-        if line.is_empty() {
-            writeln!(f)?;
-        } else {
-            write!(f, "\n{:width$}{line}", "", width = prefix.len())?;
-        }
-    }
-
-    Ok(())
-}
-
 #[derive(because::Message)]
 pub(crate) enum Message {
     #[message("Cannot set custom bitrate for {0}")]
     CustomBitrate(String),
     #[message("Missing home directory")]
     MissingHomeDir,
-    #[message("Aborting due to previous errors, use --keep-going to ignore.")]
-    AbortingDueToErrors,
+    #[message("Aborting due to {0} errors")]
+    AbortingDueToErrors(usize),
     #[message("{0}")]
     Failures(String),
     #[message(
@@ -95,18 +36,22 @@ pub(crate) enum Message {
     TrashLink,
     #[message("Removing source after linking it into the trash, leaving it in place")]
     TrashRemoveSource,
-    #[message("reading source contents")]
+    #[message("Reading the source")]
     ReadingSourceContents,
-    #[message("spawning process")]
-    SpawningProcess,
-    #[message("writing to stdin")]
+    #[message("Running {0}")]
+    Running(PathBuf),
+    #[message("Writing the source to ffmpeg")]
     WritingStdin,
-    #[message("missing stdin")]
-    MissingStdin,
-    #[message("waiting for process")]
-    WaitingForProcess,
-    #[message("Writing output")]
-    WritingOutput,
+    #[message("ffmpeg failed: {0}")]
+    FfmpegFailed(ExitStatus),
+    #[message("Creating directory {0}")]
+    CreatingDirectory(PathBuf),
+    #[message("Removing {0}")]
+    RemovingFile(PathBuf),
+    #[message("Renaming {0}")]
+    RenamingFile(PathBuf),
+    #[message("Interrupted")]
+    Interrupted,
     #[message("Walking {0}")]
     Walking(PathBuf),
     #[message("Canonicalizing {0}")]

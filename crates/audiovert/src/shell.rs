@@ -1,7 +1,6 @@
 use core::fmt;
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
@@ -89,47 +88,15 @@ pub(crate) fn escape_in_bash(c: char) -> Option<&'static str> {
     }
 }
 
-/// Helper type to format a commands with argument substitutions.
-pub(crate) struct FormatCommand<'a> {
-    cmd: &'a Command,
-    replacements: HashMap<&'a OsStr, Cow<'a, str>>,
-}
-
-impl<'a> FormatCommand<'a> {
-    pub(crate) fn new(cmd: &'a Command) -> Self {
-        Self {
-            cmd,
-            replacements: HashMap::new(),
-        }
-    }
-
-    /// Insert a replacement for a given argument.
-    pub(crate) fn replace(
-        &mut self,
-        key: &'a (impl AsRef<OsStr> + ?Sized),
-        value: impl Into<Cow<'a, str>>,
-    ) {
-        self.replacements.insert(key.as_ref(), value.into());
-    }
-}
+/// Formats a command as it would be typed into a shell.
+pub(crate) struct FormatCommand<'a>(pub(crate) &'a Command);
 
 impl fmt::Display for FormatCommand<'_> {
-    #[inline]
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let program = self.cmd.get_program();
+        write!(f, "{}", escape(self.0.get_program()))?;
 
-        if let Some(value) = self.replacements.get(program) {
-            write!(f, "{value}")?;
-        } else {
-            write!(f, "{}", escape(program))?;
-        }
-
-        for arg in self.cmd.get_args() {
-            if let Some(value) = self.replacements.get(arg) {
-                write!(f, " {value}")?;
-            } else {
-                write!(f, " {}", escape(arg))?;
-            }
+        for arg in self.0.get_args() {
+            write!(f, " {}", escape(arg))?;
         }
 
         Ok(())

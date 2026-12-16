@@ -104,8 +104,6 @@
 //!
 //! [manual]: https://udoprog.github.io/mediavert/#/manual/audio
 
-#![allow(clippy::drain_collect)]
-
 mod bitrates;
 pub mod cli;
 mod condition;
@@ -113,9 +111,7 @@ mod config;
 mod error;
 pub use self::error::Error;
 mod format;
-mod link;
 mod meta;
-mod out;
 mod set_bit_rate;
 mod shell;
 mod tasks;

@@ -1,3 +1,4 @@
+use core::fmt::Write;
 use core::str::FromStr;
 
 use std::borrow::Cow;
@@ -13,7 +14,6 @@ use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
 use crate::config::{Db, Source};
 use crate::error::{Context, Message, Result};
 use crate::format::Format;
-use crate::out::{Out, blank, info};
 
 pub(crate) struct Parts {
     year: i16,
@@ -379,18 +379,16 @@ impl Meta {
         self.file.tags().iter().map(|tag| tag.item_count()).sum()
     }
 
-    /// Dump tags to output.
-    pub(crate) fn dump(&self, o: &mut Out<'_>) -> Result<()> {
+    /// Write the tags as indented lines to `out`, each line starting with
+    /// `indent`.
+    pub(crate) fn dump(&self, out: &mut String, indent: &str) {
         for tag in self.file.tags() {
-            info!(o, "tag: {}", repr_tag_type(tag.tag_type()));
-            let mut o = o.indent(1);
+            _ = writeln!(out, "{indent}tag: {}", repr_tag_type(tag.tag_type()));
 
             for item in tag.items() {
-                dump_tag_item(&mut o, item)?;
+                dump_tag_item(out, indent, item);
             }
         }
-
-        Ok(())
     }
 
     pub(crate) fn tag_file(&self, to: Format, path: &Path) -> Result<()> {
@@ -439,23 +437,14 @@ impl Meta {
     }
 }
 
-fn dump_tag_item(o: &mut Out<'_>, item: &TagItem) -> Result<()> {
-    info!(o, "{:?}:", item.key());
-    let mut o = o.indent(1);
+fn dump_tag_item(out: &mut String, indent: &str, item: &TagItem) {
+    _ = writeln!(out, "{indent}  {:?}:", item.key());
 
-    match item.value() {
-        ItemValue::Text(text) => {
-            blank!(o, "text: {text:?}");
-        }
-        ItemValue::Locator(link) => {
-            blank!(o, "link: {link:?}");
-        }
-        ItemValue::Binary(data) => {
-            blank!(o, "binary: {} bytes", data.len());
-        }
-    }
-
-    Ok(())
+    _ = match item.value() {
+        ItemValue::Text(text) => writeln!(out, "{indent}    text: {text:?}"),
+        ItemValue::Locator(link) => writeln!(out, "{indent}    link: {link:?}"),
+        ItemValue::Binary(data) => writeln!(out, "{indent}    binary: {} bytes", data.len()),
+    };
 }
 
 fn format_file_type(format: Format) -> FileType {

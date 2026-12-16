@@ -82,6 +82,7 @@
 //! [manual]: https://udoprog.github.io/mediavert/#/manual/
 //! [installing]: https://udoprog.github.io/mediavert/#/manual/installing
 
+use std::error::Error;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -110,20 +111,20 @@ struct Opts {
 
 fn main() -> ExitCode {
     let opts = Opts::parse();
+    let mut flags = opts.flags;
 
-    match opts.command {
-        Command::Books(books) => {
-            let app = App::builder("mediavert").flags(opts.flags).start();
-            app.run(|scope| bookvert::cli::entry(scope, &books))
-        }
-        Command::Audio(audio) => match audiovert::cli::entry(&audio) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{}", error.report());
-                ExitCode::FAILURE
-            }
-        },
+    if let Command::Audio(audio) = &opts.command {
+        flags.verbose |= audio.is_dry_run();
     }
+
+    let app = App::builder("mediavert").flags(flags).start();
+
+    app.run(|scope| match &opts.command {
+        Command::Books(books) => bookvert::cli::entry(scope, books).map_err(Box::<dyn Error>::from),
+        Command::Audio(audio) => {
+            audiovert::cli::entry(scope, audio).map_err(Box::<dyn Error>::from)
+        }
+    })
 }
 
 #[cfg(test)]
@@ -142,5 +143,12 @@ mod tests {
         let opts = Opts::try_parse_from(["mediavert", "books", "-v", "path"]).unwrap();
         assert!(opts.flags.verbose);
         assert!(matches!(opts.command, Command::Books(..)));
+    }
+
+    #[test]
+    fn verbose_is_global_for_audio() {
+        let opts = Opts::try_parse_from(["mediavert", "audio", "-v", "path"]).unwrap();
+        assert!(opts.flags.verbose);
+        assert!(matches!(opts.command, Command::Audio(..)));
     }
 }
