@@ -16,64 +16,6 @@ pub struct Error {
     source: Option<Box<Source>>,
 }
 
-impl Error {
-    /// Format the error with its causes, one per line.
-    pub fn report(&self) -> impl fmt::Display + '_ {
-        Report(self)
-    }
-}
-
-/// Formats an error as `Error: message` followed by its numbered causes.
-struct Report<'a>(&'a (dyn std::error::Error + 'static));
-
-impl fmt::Display for Report<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Error: {}", self.0)?;
-
-        let mut causes = Vec::new();
-        let mut current = self.0.source();
-
-        while let Some(cause) = current {
-            causes.push(cause);
-            current = cause.source();
-        }
-
-        if causes.is_empty() {
-            return Ok(());
-        }
-
-        write!(f, "\n\nCaused by:")?;
-
-        if let [cause] = &causes[..] {
-            return write_cause(f, "    ", cause);
-        }
-
-        for (index, cause) in causes.iter().enumerate() {
-            write_cause(f, &format!("    {index}: "), cause)?;
-        }
-
-        Ok(())
-    }
-}
-
-/// Writes a cause after `prefix`, aligning any further lines with its first.
-fn write_cause(f: &mut fmt::Formatter<'_>, prefix: &str, cause: &dyn fmt::Display) -> fmt::Result {
-    let text = cause.to_string();
-    let mut lines = text.lines();
-
-    write!(f, "\n{prefix}{}", lines.next().unwrap_or_default())?;
-
-    for line in lines {
-        if line.is_empty() {
-            writeln!(f)?;
-        } else {
-            write!(f, "\n{:width$}{line}", "", width = prefix.len())?;
-        }
-    }
-
-    Ok(())
-}
-
 #[derive(because::Message)]
 pub(crate) enum Message {
     #[message("Invalid manga value '{0}'")]
@@ -104,8 +46,6 @@ pub(crate) enum Message {
     Opening(PathBuf),
     #[message("Reading pages from {0}")]
     ReadingPages(PathBuf),
-    #[message("Writing output")]
-    WritingOutput,
     #[message("Drawing terminal")]
     DrawingTerminal,
     #[message("Reading terminal event")]
@@ -126,6 +66,12 @@ pub(crate) enum Message {
     WritingFile(PathBuf),
     #[message("Failed to rename {from} to {to}")]
     Renaming { from: PathBuf, to: PathBuf },
+    #[message("Refusing to write {name} outside of {out}")]
+    OutsideOutput { name: String, out: PathBuf },
+    #[message("Pages missing from the source ({0})")]
+    MissingPages(usize),
+    #[message("Interrupted")]
+    Interrupted,
     #[message("1 volume failed")]
     OneVolumeFailed,
     #[message("{0} volumes failed")]
@@ -148,38 +94,4 @@ enum Source {
     ParseInt(ParseIntError),
     Zip(zip::result::ZipError),
     Error(Error),
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Context, Error, Message};
-
-    #[test]
-    #[allow(clippy::invalid_regex)]
-    fn report_numbers_causes_and_aligns_lines() {
-        let error: Error = regex::Regex::new("(")
-            .with_context(|| Message::ParsingRegex("(".to_owned()))
-            .unwrap_err();
-        let error = Err::<(), _>(error)
-            .context(Message::ParsingPickPredicate("/(/".to_owned()))
-            .unwrap_err();
-
-        let expected = "\
-Error: Parsing pick predicate '/(/'
-
-Caused by:
-    0: Parsing regex '('
-    1: regex parse error:
-           (
-           ^
-       error: unclosed group";
-
-        assert_eq!(error.report().to_string(), expected);
-    }
-
-    #[test]
-    fn report_without_causes() {
-        let error = Error::from(Message::MissingPickTarget);
-        assert_eq!(error.report().to_string(), "Error: Missing pick target");
-    }
 }

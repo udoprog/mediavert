@@ -105,6 +105,5 @@ use self::state::{Book, Page, State, Volume};
 
 pub mod cli;
 mod error;
-mod output;
 pub use self::error::Error;
 mod styles;

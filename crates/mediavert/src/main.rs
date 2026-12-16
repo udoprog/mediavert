@@ -85,6 +85,7 @@
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use fanfare::{App, Flags};
 
 #[derive(Subcommand)]
 enum Command {
@@ -103,21 +104,43 @@ const VERSION: &str = match option_env!("MEDIAVERT_VERSION") {
 struct Opts {
     #[command(subcommand)]
     command: Command,
+    #[command(flatten)]
+    flags: Flags,
 }
 
 fn main() -> ExitCode {
     let opts = Opts::parse();
 
-    let reported = match opts.command {
-        Command::Books(opts) => bookvert::cli::entry(&opts).map_err(|e| e.report().to_string()),
-        Command::Audio(opts) => audiovert::cli::entry(&opts).map_err(|e| e.report().to_string()),
-    };
-
-    match reported {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(report) => {
-            eprintln!("{report}");
-            ExitCode::FAILURE
+    match opts.command {
+        Command::Books(books) => {
+            let app = App::builder("mediavert").flags(opts.flags).start();
+            app.run(|scope| bookvert::cli::entry(scope, &books))
         }
+        Command::Audio(audio) => match audiovert::cli::entry(&audio) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{}", error.report());
+                ExitCode::FAILURE
+            }
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::{Command, Opts};
+
+    #[test]
+    fn arguments() {
+        Opts::command().debug_assert();
+    }
+
+    #[test]
+    fn verbose_is_global_for_books() {
+        let opts = Opts::try_parse_from(["mediavert", "books", "-v", "path"]).unwrap();
+        assert!(opts.flags.verbose);
+        assert!(matches!(opts.command, Command::Books(..)));
     }
 }

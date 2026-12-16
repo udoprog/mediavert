@@ -15,3 +15,4 @@ categories = ["command-line-utilities"]
 bookvert = { path = "../bookvert", version = "0.0.15" }
 audiovert = { path = "../audiovert", version = "0.0.15" }
 clap.workspace = true
+fanfare = { version = "0.3.0", default-features = false, features = ["clap"] }

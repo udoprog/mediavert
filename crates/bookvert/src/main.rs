@@ -7,6 +7,7 @@
 use std::process::ExitCode;
 
 use clap::Parser;
+use fanfare::{App, Flags};
 
 const VERSION: &str = match option_env!("MEDIAVERT_VERSION") {
     Some(v) => v,
@@ -19,16 +20,24 @@ const VERSION: &str = match option_env!("MEDIAVERT_VERSION") {
 struct Opts {
     #[command(flatten)]
     inner: bookvert::cli::Bookvert,
+    #[command(flatten)]
+    flags: Flags,
 }
 
 fn main() -> ExitCode {
     let opts = Opts::parse();
+    let app = App::builder("bookvert").flags(opts.flags).start();
+    app.run(|scope| bookvert::cli::entry(scope, &opts.inner))
+}
 
-    match bookvert::cli::entry(&opts.inner) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{}", error.report());
-            ExitCode::FAILURE
-        }
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::Opts;
+
+    #[test]
+    fn arguments() {
+        Opts::command().debug_assert();
     }
 }

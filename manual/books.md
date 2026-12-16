@@ -146,3 +146,20 @@ and `--summary`.
 * **Safe writes:** each `.cbz` is written to a temporary `.part` file first and
   renamed into place only when complete. Existing output files are never
   overwritten unless `--force` / `-f` is passed.
+
+## Output
+
+While it runs, `mediavert books` shows what it is doing on stderr: scanning the
+inputs, grouping them into volumes, picking, and a line for each `.cbz` it
+writes (or would write, with `--dry-run`) with its page count, size and source.
+Warnings about input names, such as a name with several numbers or an unsafe
+archive entry, say which folder or archive they are about.
+
+The paths of the written `.cbz` files are printed on stdout, one per line, so
+they can be piped to another program.
+
+* `--verbose` / `-v` also shows the `ComicInfo.xml` of each volume.
+* `--quiet` / `-q` only shows what went wrong, and the written paths.
+* `--plain` prints only lines which stay, without redrawing what is running.
+  This is what happens anyway when stderr is not a terminal.
+* `--color <WHEN>` picks when to use colour: `auto`, `always`, or `never`.

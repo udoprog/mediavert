@@ -12,17 +12,16 @@ use std::rc::Rc;
 
 use archive::Archive;
 use clap::Parser;
+use fanfare::{Diagnostic, List, Scope, Text};
 use ignore::WalkBuilder;
 use language_tags::LanguageTag;
 use regex::Regex;
 use relative_path::{RelativePath, RelativePathBuf};
-use termcolor::{ColorSpec, StandardStream, StandardStreamLock};
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 use crate::error::{Context, Error, Message, Result};
-use crate::output::Output;
 use crate::state::{BookSource, BookSourceType, PageMetadata};
 use crate::{App, Book, Page, State, Volume};
 
@@ -79,9 +78,6 @@ pub struct Bookvert {
     /// Non-interactive mode: errors out if a choice is required.
     #[arg(long, short = 'n')]
     non_interactive: bool,
-    /// Verbose output.
-    #[arg(long, short = 'v')]
-    verbose: bool,
     /// Perform a trial run with no changes made.
     #[arg(long)]
     dry_run: bool,
@@ -577,16 +573,20 @@ fn as_ext(ext: &str) -> Option<&'static str> {
     None
 }
 
-pub fn entry(opts: &Bookvert) -> Result<()> {
-    let mut warn_col: ColorSpec = ColorSpec::new();
-    warn_col.set_fg(Some(termcolor::Color::Yellow));
+impl fmt::Display for BookLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BookLocation::Directory { dir } => dir.display().fmt(f),
+            BookLocation::Archive { path, dir, .. } if dir.as_str().is_empty() => {
+                path.display().fmt(f)
+            }
+            BookLocation::Archive { path, dir, .. } => write!(f, "{}/{dir}", path.display()),
+        }
+    }
+}
 
-    let mut ok_col: ColorSpec = ColorSpec::new();
-    ok_col.set_fg(Some(termcolor::Color::Green));
-
-    let mut err_col: ColorSpec = ColorSpec::new();
-    err_col.set_fg(Some(termcolor::Color::Red));
-
+/// Runs bookvert, reporting what it does to `scope`.
+pub fn entry(scope: &Scope, opts: &Bookvert) -> Result<()> {
     let mut picker = Picker::default();
 
     for pat in &opts.pick {
@@ -595,10 +595,52 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             .with_context(|| Message::ParsingPickPredicate(pat.clone()))?;
     }
 
+    let books = scope
+        .step("scanning")
+        .run(|scope| scan(scope, &opts.path))?;
+
+    let step = scope.step("grouping");
+    let mut state = group_books(&step, opts, &picker, books);
+    step.ok();
+
+    if state.volumes.is_empty() {
+        scope.warning("No books found or matched");
+        return Ok(());
+    }
+
+    // Automatically determine name to use if possible.
+    'name: {
+        if let Some(name) = &opts.name {
+            state.name = Some(name.clone());
+            break 'name;
+        }
+
+        let mut it = state.names.iter();
+
+        if let Some(first) = it.next()
+            && it.next().is_none()
+        {
+            state.name = Some(first.to_string());
+            break 'name;
+        }
+    }
+
+    scope
+        .step("picking")
+        .run(|scope| pick(scope, opts, &mut state))?;
+
+    let volume_name = state.name.as_deref().context(Message::MissingVolumeName)?;
+    write_volumes(scope, opts, &state, volume_name)
+}
+
+/// Finds the books in `paths`, from directories of images and from archives.
+fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>> {
     let mut files = Vec::new();
     let mut archives = Vec::new();
 
-    for from_path in &opts.path {
+    for from_path in paths {
+        scope.activity(from_path.display());
+
         let walk = WalkBuilder::new(from_path)
             .ignore(false)
             .git_ignore(false)
@@ -636,14 +678,10 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         }
     }
 
+    scope.clear_activity();
     files.sort();
 
-    let o = StandardStream::stdout(termcolor::ColorChoice::Auto);
-    let mut o = Output(o.lock());
-
     let mut books = BTreeMap::<BookLocation, _>::new();
-    let mut by_number = BTreeMap::<_, Vec<_>>::new();
-    let mut state = State::default();
 
     for (from_path, from, ext) in &files {
         let Some(dir) = from.parent() else {
@@ -701,143 +739,139 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         });
     }
 
-    for (archive_path, archive) in archives {
-        let mut pages = Vec::new();
+    let total = archives.len();
 
-        let mut skipped = Vec::new();
+    for (n, (archive_path, archive)) in archives.into_iter().enumerate() {
+        scope.progress(n, total);
 
-        let result = archive.enumerate(
-            &archive_path,
-            &mut |path, m| {
-                if let Some(ext) = path.extension().and_then(as_ext) {
-                    pages.push((path.to_owned(), m, ext));
-                }
-
-                Ok(())
-            },
-            &mut |name| skipped.push(name.to_owned()),
-        );
-
-        for name in skipped {
-            o.set_color(&warn_col)?;
-            write!(o, "[skipped] ")?;
-            o.reset()?;
-            writeln!(
-                o,
-                "{}: unsafe entry name {}",
-                archive_path.display(),
-                escape(&name)
-            )?;
-        }
-
-        if let Err(error) = result {
-            o.set_color(&err_col)?;
-            write!(o, "[error] ")?;
-            o.reset()?;
-            write!(o, "{error}")?;
-
-            let mut source = core::error::Error::source(&error);
-
-            while let Some(e) = source {
-                write!(o, ": {e}")?;
-                source = e.source();
-            }
-
-            writeln!(o)?;
-            continue;
-        }
-
-        pages.sort_by(|(a, ..), (b, ..)| a.cmp(b));
-
-        let mut books_by_dir = BTreeMap::new();
-
-        for (path, m, ext) in pages {
-            let Some(dir) = path.parent() else {
-                continue;
-            };
-
-            let book = books_by_dir.entry(dir.to_owned()).or_insert_with(|| Book {
-                source: BookSource {
-                    path: archive_path.to_owned(),
-                    kind: BookSourceType::Archive(archive),
-                },
-                name: dir.to_string(),
-                pages: Vec::new(),
-                number: None,
-                numbers: Vec::new(),
-            });
-
-            book.pages.push(Page {
-                path,
-                metadata: PageMetadata { size: m.size },
-                ext,
-            });
-        }
-
-        let archive_name = archive_path.file_stem().and_then(OsStr::to_str);
-        let single = books_by_dir.len() <= 1;
-
-        for (dir, mut book) in books_by_dir {
-            // The only book, or the pages at the archive root, are numbered by
-            // the archive name; other directories by their own name.
-            let name = if single || dir.as_str().is_empty() {
-                archive_name
-            } else {
-                dir.file_name()
-            };
-
-            if let Some(name) = name {
-                (book.number, book.numbers) = volume_number(name);
-            }
-
-            let location = BookLocation::Archive {
-                path: archive_path.to_owned(),
-                archive,
-                dir,
-            };
-
-            books.insert(location, book);
-        }
+        // A broken archive fails its own step, and the others are still read.
+        _ = scope
+            .step(format_args!("reading {}", archive_path.display()))
+            .run(|scope| read_archive(scope, &archive_path, archive, &mut books));
     }
 
-    let e = StandardStream::stderr(termcolor::ColorChoice::Auto);
-    let mut e = Output(e.lock());
+    scope.clear_progress();
+    scope.result(format_args!(
+        "{} {}",
+        books.len(),
+        plural(books.len(), "book")
+    ));
+    Ok(books)
+}
 
-    for (location, book) in books {
-        let write_location = |e: &mut StandardStreamLock<'_>| -> io::Result<()> {
-            match &location {
-                BookLocation::Directory { dir } => write!(e, "{}", dir.display()),
-                BookLocation::Archive { path, dir, .. } if dir.as_str().is_empty() => {
-                    write!(e, "{}", path.display())
-                }
-                BookLocation::Archive { path, dir, .. } => write!(e, "{}/{dir}", path.display()),
+/// Adds the books inside of an archive to `books`.
+fn read_archive(
+    scope: &Scope,
+    archive_path: &Path,
+    archive: Archive,
+    books: &mut BTreeMap<BookLocation, Book>,
+) -> Result<(), archive::Error> {
+    let mut pages = Vec::new();
+    let mut skipped = Vec::new();
+
+    let result = archive.enumerate(
+        archive_path,
+        &mut |path, m| {
+            if let Some(ext) = path.extension().and_then(as_ext) {
+                pages.push((path.to_owned(), m, ext));
             }
+
+            Ok(())
+        },
+        &mut |name| skipped.push(name.to_owned()),
+    );
+
+    for name in skipped {
+        let message = format!("Skipped unsafe entry name {}", escape(&name));
+        scope.emit(Diagnostic::warning(message).file(archive_path.display()));
+    }
+
+    result?;
+
+    pages.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+
+    let mut books_by_dir = BTreeMap::new();
+
+    for (path, m, ext) in pages {
+        let Some(dir) = path.parent() else {
+            continue;
         };
 
+        let book = books_by_dir.entry(dir.to_owned()).or_insert_with(|| Book {
+            source: BookSource {
+                path: archive_path.to_owned(),
+                kind: BookSourceType::Archive(archive),
+            },
+            name: dir.to_string(),
+            pages: Vec::new(),
+            number: None,
+            numbers: Vec::new(),
+        });
+
+        book.pages.push(Page {
+            path,
+            metadata: PageMetadata { size: m.size },
+            ext,
+        });
+    }
+
+    let archive_name = archive_path.file_stem().and_then(OsStr::to_str);
+    let count = books_by_dir.len();
+    let single = count <= 1;
+
+    for (dir, mut book) in books_by_dir {
+        // The only book, or the pages at the archive root, are numbered by
+        // the archive name; other directories by their own name.
+        let name = if single || dir.as_str().is_empty() {
+            archive_name
+        } else {
+            dir.file_name()
+        };
+
+        if let Some(name) = name {
+            (book.number, book.numbers) = volume_number(name);
+        }
+
+        let location = BookLocation::Archive {
+            path: archive_path.to_owned(),
+            archive,
+            dir,
+        };
+
+        books.insert(location, book);
+    }
+
+    scope.result(format_args!("{count} {}", plural(count, "book")));
+    Ok(())
+}
+
+/// Groups books into volumes by their number, keeping those `opts` includes,
+/// and picks a book for each volume where `picker` says which.
+fn group_books(
+    scope: &Scope,
+    opts: &Bookvert,
+    picker: &Picker,
+    books: BTreeMap<BookLocation, Book>,
+) -> State {
+    let mut by_number = BTreeMap::<_, Vec<_>>::new();
+    let mut state = State::default();
+
+    for (location, book) in books {
         if book.number.is_none() {
-            e.set_color(&warn_col)?;
-            write!(e, "[skipped] ")?;
-            e.reset()?;
-            e.with(write_location)?;
-            writeln!(e, ": no volume number")?;
+            let diagnostic = Diagnostic::warning("Skipped, no volume number in the name");
+            scope.emit(diagnostic.file(&location));
         }
 
         if let (Some(number), [_, _, ..]) = (book.number, &book.numbers[..]) {
-            e.set_color(&warn_col)?;
-            write!(e, "[warning] ")?;
-            e.reset()?;
-            e.with(write_location)?;
-            write!(e, ": several numbers in name (")?;
+            let numbers = book
+                .numbers
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
 
-            for (i, n) in book.numbers.iter().enumerate() {
-                if i > 0 {
-                    write!(e, ", ")?;
-                }
-
-                write!(e, "{n}")?;
-            }
-
-            writeln!(e, "), using volume {number}")?;
+            let message = format!("Several numbers in the name ({numbers}), using volume {number}");
+            scope.emit(Diagnostic::warning(message).file(&location));
         }
 
         let book = Rc::new(book);
@@ -895,96 +929,82 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         state.volumes.push(volume);
     }
 
-    if state.volumes.is_empty() {
-        e.set_color(&warn_col)?;
-        write!(e, "[warning] ")?;
-        e.reset()?;
-        writeln!(e, "No books found or matched")?;
-        return Ok(());
-    }
+    let count = state.volumes.len();
+    scope.result(format_args!("{count} {}", plural(count, "volume")));
+    state
+}
 
-    // Automatically determine name to use if possible.
-    'name: {
-        if let Some(name) = &opts.name {
-            state.name = Some(name.clone());
-            break 'name;
-        }
-
-        let mut it = state.names.iter();
-
-        if let Some(first) = it.next()
-            && it.next().is_none()
-        {
-            state.name = Some(first.to_string());
-            break 'name;
-        }
-    }
-
+/// Settles the series name and a book for each volume, in the interactive
+/// picker unless `--non-interactive` is set.
+fn pick(scope: &Scope, opts: &Bookvert, state: &mut State) -> Result<()> {
     if opts.non_interactive {
-        let mut is_error = false;
-
-        if state.name.is_none() {
-            o.set_color(&err_col)?;
-            write!(o, "[error] ")?;
-            o.reset()?;
-
-            writeln!(o, "Use `--name <name>` to set one name of the series:")?;
-
-            for name in &state.names {
-                writeln!(o, "  {}", escape(name))?;
-            }
-
-            is_error = true;
-        }
-
-        for volume in &state.volumes {
-            if volume.picked.is_some() {
-                continue;
-            }
-
-            o.set_color(&err_col)?;
-            write!(o, "[error] ")?;
-            o.reset()?;
-
-            writeln!(
-                o,
-                "{number:03}: more than one match, use something like `-p {number}=0` to pick one:",
-                number = volume.number,
-            )?;
-
-            for (idx, book) in volume.books.iter().enumerate() {
-                writeln!(
-                    o,
-                    "  {idx}: {} ({} pages, {} bytes)",
-                    escape(&book.name),
-                    book.pages.len(),
-                    book.bytes(),
-                )?;
-
-                if opts.verbose {
-                    o.set_color(&warn_col)?;
-                    write!(o, "    [source]")?;
-                    o.reset()?;
-                    writeln!(o, " {}", book.source.path.display())?;
-                }
-            }
-
-            is_error = true;
-        }
-
-        if is_error {
+        if !check_picks(scope, state) {
             return Err(Error::from(Message::NonInteractiveErrors));
         }
     } else {
+        // The picker draws on the terminal and reads keys from it.
+        let _terminal = scope.interactive();
         let mut app = App::default();
 
-        if !app.run(&mut state)? {
+        if !app.run(state)? {
             return Err(Error::from(Message::UserCancelled));
         }
     }
 
-    let volume_name = state.name.context(Message::MissingVolumeName)?;
+    let picked = state.picked();
+    scope.result(format_args!("{picked} {}", plural(picked, "volume")));
+    Ok(())
+}
 
+/// Emits an error for the series name and for each volume which still needs
+/// a choice, returning `true` if there are none.
+fn check_picks(scope: &Scope, state: &State) -> bool {
+    let mut is_fine = true;
+
+    if state.name.is_none() {
+        let mut diagnostic =
+            Diagnostic::error("The series has no name").hint("use `--name <name>` to set one");
+
+        for name in &state.names {
+            diagnostic = diagnostic.note(format_args!("found {}", escape(name)));
+        }
+
+        scope.emit(diagnostic);
+        is_fine = false;
+    }
+
+    for volume in &state.volumes {
+        if volume.picked.is_some() {
+            continue;
+        }
+
+        let number = volume.number;
+
+        let mut diagnostic =
+            Diagnostic::error(format_args!("Volume {number:03} has more than one match")).hint(
+                format_args!("use something like `-p {number}=0` to pick one"),
+            );
+
+        for (idx, book) in volume.books.iter().enumerate() {
+            diagnostic = diagnostic.note(format_args!(
+                "{idx}: {} ({} {}, {}) from {}",
+                escape(&book.name),
+                book.pages.len(),
+                plural(book.pages.len(), "page"),
+                fanfare::bytes(book.bytes()),
+                book.source.path.display(),
+            ));
+        }
+
+        scope.emit(diagnostic);
+        is_fine = false;
+    }
+
+    is_fine
+}
+
+/// Writes the picked book of each volume, as a task of its own.
+fn write_volumes(scope: &Scope, opts: &Bookvert, state: &State, volume_name: &str) -> Result<()> {
     let volume_digits = if opts.volume_digits == 0 {
         let max = state.volumes.iter().map(|v| v.number).max().unwrap_or(0);
         max.checked_ilog10().map_or(1, |n| n as usize + 1)
@@ -992,133 +1012,37 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         opts.volume_digits
     };
 
+    let name = if opts.dry_run {
+        "writing (dry run)"
+    } else {
+        "writing"
+    };
+
+    let group = scope.group(name, state.picked());
     let mut failed = 0usize;
 
-    for c in &state.volumes {
-        let Some(book) = c.selected() else {
+    for volume in &state.volumes {
+        let Some(book) = volume.selected() else {
             continue;
         };
 
-        let file_name = format!("{volume_name} {:0width$}", c.number, width = volume_digits);
-
-        // The name may contain separators, which places the file in a
-        // subdirectory, but it must never leave --out.
-        if !Path::new(&file_name)
-            .components()
-            .all(|part| matches!(part, Component::Normal(..)))
-        {
-            o.set_color(&err_col)?;
-            write!(o, "[error] ")?;
-            o.reset()?;
-            writeln!(
-                o,
-                "{:03}: refusing to write {} outside of {}",
-                c.number,
-                escape(&file_name),
-                opts.out.display()
-            )?;
-            failed += 1;
-            continue;
+        if scope.interrupt().is_set() {
+            return Err(Error::from(Message::Interrupted));
         }
 
-        let mut target = opts.out.join(file_name);
-        target.add_extension("cbz");
-
-        let color = if opts.dry_run { &warn_col } else { &ok_col };
-        o.set_color(color)?;
-        write!(o, "[from]")?;
-        o.reset()?;
-
-        writeln!(
-            o,
-            " {:0width$}: {}",
-            c.number,
-            book.source.path.display(),
+        let file_name = format!(
+            "{volume_name} {:0width$}",
+            volume.number,
             width = volume_digits
-        )?;
+        );
 
-        let comic_info = config_info(opts, &volume_name, c, book).context(Message::ComicInfo)?;
+        let task = group.task(format_args!("{file_name}.cbz"));
 
-        if opts.verbose {
-            o.set_color(&ok_col)?;
-            write!(o, "  [info] ")?;
-            o.reset()?;
-            writeln!(o, "ComicInfo.xml:")?;
-
-            for line in comic_info.lines() {
-                writeln!(o, "    {line}")?;
-            }
-        }
-
-        if target.exists() && !opts.force {
-            o.set_color(&warn_col)?;
-            write!(o, "  [exists] ")?;
-            o.reset()?;
-            writeln!(o, "{} (--force to overwrite)", target.display())?;
-            continue;
-        }
-
-        let missing;
-        let size;
-        let mut part = None;
-
-        if opts.dry_run {
-            let (sink, m) = write_book(CountingSink::default(), &comic_info, book)?;
-            missing = m;
-            size = sink.len;
-        } else {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| Message::CreatingParentDir(parent.to_owned()))?;
-            }
-
-            let p = PartFile::create(&target)?;
-            let (w, m) = write_book(BufWriter::new(&p.file), &comic_info, book)
-                .with_context(|| Message::WritingFile(p.path.clone()))?;
-            w.into_inner()
-                .map_err(|e| e.into_error())
-                .with_context(|| Message::WritingFile(p.path.clone()))?;
-            missing = m;
-            size = p
-                .file
-                .metadata()
-                .with_context(|| Message::ReadingMetadata(p.path.clone()))?
-                .len();
-            part = Some(p);
-        }
-
-        if !missing.is_empty() {
-            for page in missing {
-                o.set_color(&err_col)?;
-                write!(o, "  [missing] ")?;
-                o.reset()?;
-                writeln!(o, "{}", page.path)?;
-            }
-
+        if task
+            .run(|scope| write_volume(scope, opts, volume_name, volume, book, &file_name))
+            .is_err()
+        {
             failed += 1;
-            continue;
-        }
-
-        if opts.dry_run {
-            o.set_color(&warn_col)?;
-            write!(o, "  [dry-run] ")?;
-            o.reset()?;
-        } else {
-            o.set_color(&ok_col)?;
-            write!(o, "  [file] ")?;
-            o.reset()?;
-        }
-
-        writeln!(
-            o,
-            "{} ({} pages, {} bytes)",
-            target.display(),
-            book.pages.len(),
-            size
-        )?;
-
-        if let Some(part) = part {
-            part.commit(&target)?;
         }
     }
 
@@ -1126,6 +1050,107 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         0 => Ok(()),
         1 => Err(Error::from(Message::OneVolumeFailed)),
         n => Err(Error::from(Message::VolumesFailed(n))),
+    }
+}
+
+/// Writes `book` as the .cbz archive `file_name` in the output directory.
+fn write_volume(
+    scope: &Scope,
+    opts: &Bookvert,
+    volume_name: &str,
+    volume: &Volume,
+    book: &Book,
+    file_name: &str,
+) -> Result<()> {
+    // The name may contain separators, which places the file in a
+    // subdirectory, but it must never leave --out.
+    if !Path::new(file_name)
+        .components()
+        .all(|part| matches!(part, Component::Normal(..)))
+    {
+        return Err(Error::from(Message::OutsideOutput {
+            name: escape(file_name).into_owned(),
+            out: opts.out.clone(),
+        }));
+    }
+
+    let mut target = opts.out.join(file_name);
+    target.add_extension("cbz");
+
+    let source = book.source.path.display();
+    scope.activity(&source);
+
+    let comic_info = config_info(opts, volume_name, volume, book).context(Message::ComicInfo)?;
+    scope.output(&comic_info);
+
+    if target.exists() && !opts.force {
+        scope.skip_task("already exists, pass `--force` to overwrite it");
+        return Ok(());
+    }
+
+    let missing;
+    let size;
+    let mut part = None;
+
+    if opts.dry_run {
+        let (sink, m) = write_book(CountingSink::default(), &comic_info, book)?;
+        missing = m;
+        size = sink.len;
+    } else {
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| Message::CreatingParentDir(parent.to_owned()))?;
+        }
+
+        let p = PartFile::create(&target)?;
+        let (w, m) = write_book(BufWriter::new(&p.file), &comic_info, book)
+            .with_context(|| Message::WritingFile(p.path.clone()))?;
+        w.into_inner()
+            .map_err(|e| e.into_error())
+            .with_context(|| Message::WritingFile(p.path.clone()))?;
+        missing = m;
+        size = p
+            .file
+            .metadata()
+            .with_context(|| Message::ReadingMetadata(p.path.clone()))?
+            .len();
+        part = Some(p);
+    }
+
+    if !missing.is_empty() {
+        let mut pages = String::new();
+
+        for page in &missing {
+            pages.push_str(page.path.as_str());
+            pages.push('\n');
+        }
+
+        scope.output(pages);
+        return Err(Error::from(Message::MissingPages(missing.len())));
+    }
+
+    if let Some(part) = part {
+        part.commit(&target)?;
+    }
+
+    scope.result(format_args!(
+        "{} {}, {} from {source}",
+        book.pages.len(),
+        plural(book.pages.len(), "page"),
+        fanfare::bytes(size)
+    ));
+
+    let mut list = List::default();
+    list.push(Text::new().path(target.display().to_string()));
+    scope.print(list);
+    Ok(())
+}
+
+fn plural(count: usize, word: &str) -> Cow<'_, str> {
+    if count == 1 {
+        Cow::Borrowed(word)
+    } else {
+        Cow::Owned(format!("{word}s"))
     }
 }
 
@@ -1467,4 +1492,156 @@ fn xml_escape(input: &str) -> Cow<'_, str> {
     }
 
     Cow::Owned(escaped)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use clap::Parser;
+    use fanfare::Severity;
+    use fanfare::testing::{Outcome, Recorder};
+    use relative_path::RelativePathBuf;
+
+    use super::{
+        Book, BookLocation, BookSource, BookSourceType, Bookvert, Page, PageMetadata, Picker,
+        State, Volume, check_picks, group_books, write_volumes,
+    };
+
+    fn book(dir: &str, name: &str, pages: usize) -> Book {
+        let (number, numbers) = super::volume_number(name);
+
+        Book {
+            source: BookSource {
+                path: PathBuf::from(dir).join(name),
+                kind: BookSourceType::Directory,
+            },
+            name: name.to_owned(),
+            pages: (0..pages)
+                .map(|n| Page {
+                    path: RelativePathBuf::from(format!("{n}.jpg")),
+                    metadata: PageMetadata { size: 100 },
+                    ext: "jpg",
+                })
+                .collect(),
+            number,
+            numbers,
+        }
+    }
+
+    fn opts(args: &[&str]) -> Bookvert {
+        Bookvert::try_parse_from(["bookvert"].iter().chain(args)).unwrap()
+    }
+
+    #[test]
+    fn grouping_warns_about_names() {
+        let mut books = BTreeMap::new();
+
+        for name in ["Chapter 1", "Chapter 1 fix", "Season 2 Vol 3", "Extras"] {
+            let location = BookLocation::Directory {
+                dir: PathBuf::from("in").join(name),
+            };
+
+            books.insert(location, book("in", name, 2));
+        }
+
+        let opts = opts(&[]);
+        let recorder = Recorder::new();
+        let state = group_books(&recorder, &opts, &Picker::default(), books);
+        let described = recorder.end();
+
+        let numbers = state.volumes.iter().map(|v| v.number).collect::<Vec<_>>();
+        assert_eq!(numbers, [1, 3]);
+        assert_eq!(state.volumes[0].picked, None);
+        assert_eq!(state.volumes[1].picked, Some(0));
+
+        let diagnostics = described.diagnostics();
+        let messages = diagnostics.iter().map(|d| d.message()).collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            [
+                "Skipped, no volume number in the name",
+                "Several numbers in the name (2, 3), using volume 3",
+            ]
+        );
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.severity() == Severity::Warning)
+        );
+        assert_eq!(diagnostics[0].file(), Some("in/Extras"));
+    }
+
+    #[test]
+    fn non_interactive_needs_name_and_picks() {
+        let mut state = State::default();
+        state.names.insert("Chapter 1".to_owned());
+        state.names.insert("Chapter 1 fix".to_owned());
+
+        state.volumes.push(Volume {
+            number: 1,
+            books: vec![
+                Rc::new(book("in", "Chapter 1", 2)),
+                Rc::new(book("in", "Chapter 1 fix", 3)),
+            ],
+            picked: None,
+        });
+
+        let recorder = Recorder::new();
+        assert!(!check_picks(&recorder, &state));
+        let described = recorder.end();
+
+        let diagnostics = described.diagnostics();
+        let messages = diagnostics.iter().map(|d| d.message()).collect::<Vec<_>>();
+        assert_eq!(
+            messages,
+            [
+                "The series has no name",
+                "Volume 001 has more than one match"
+            ]
+        );
+        assert!(diagnostics.iter().all(|d| d.severity() == Severity::Error));
+        assert_eq!(
+            diagnostics[1].hints(),
+            ["use something like `-p 1=0` to pick one"]
+        );
+
+        state.name = Some("Series".to_owned());
+        state.volumes[0].picked = Some(1);
+
+        let recorder = Recorder::new();
+        assert!(check_picks(&recorder, &state));
+        assert!(recorder.end().diagnostics().is_empty());
+    }
+
+    #[test]
+    fn refuses_to_write_outside_of_out() {
+        let mut state = State::default();
+
+        state.volumes.push(Volume {
+            number: 1,
+            books: vec![Rc::new(book("in", "Chapter 1", 2))],
+            picked: Some(0),
+        });
+
+        let opts = opts(&["--dry-run", "--out", "out"]);
+        let recorder = Recorder::new();
+        let result = write_volumes(&recorder, &opts, &state, "../escape");
+        let described = recorder.end();
+
+        let error = result.unwrap_err();
+        assert_eq!(error.to_string(), "1 volume failed");
+
+        let task = described
+            .group("writing (dry run)")
+            .task("../escape 001.cbz");
+        assert_eq!(task.outcome(), Outcome::Failed);
+        assert_eq!(
+            task.error(),
+            Some("Refusing to write \"../escape 001\" outside of out")
+        );
+        assert!(described.results().is_empty());
+    }
 }
