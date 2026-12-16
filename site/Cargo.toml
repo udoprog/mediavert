@@ -1,5 +1,3 @@
-[workspace]
-
 [package]
 name = "mediavert-site"
 edition = "2024"
