@@ -25,6 +25,7 @@ pub(crate) use __error as error;
 pub(crate) use __info as info;
 pub(crate) use __warn as warn;
 
+use crate::error::{Context, Message, Result};
 use crate::link::Linkable;
 use crate::shell;
 
@@ -84,18 +85,22 @@ impl<'a> Out<'a> {
         }
     }
 
-    pub(crate) fn blank(&mut self, m: impl fmt::Display) -> io::Result<()> {
+    pub(crate) fn blank(&mut self, m: impl fmt::Display) -> Result<()> {
+        self.blank_io(m).context(Message::WritingOutput)
+    }
+
+    fn blank_io(&mut self, m: impl fmt::Display) -> io::Result<()> {
         self.prefix()?;
         writeln!(self.o, "{m}")?;
         self.o.flush()?;
         Ok(())
     }
 
-    pub(crate) fn link(
-        &mut self,
-        header: impl fmt::Display,
-        link: &dyn Linkable,
-    ) -> io::Result<()> {
+    pub(crate) fn link(&mut self, header: impl fmt::Display, link: &dyn Linkable) -> Result<()> {
+        self.link_io(header, link).context(Message::WritingOutput)
+    }
+
+    fn link_io(&mut self, header: impl fmt::Display, link: &dyn Linkable) -> io::Result<()> {
         self.prefix()?;
         write!(self.o, "{header}: ")?;
 
@@ -118,16 +123,23 @@ impl<'a> Out<'a> {
         Ok(())
     }
 
-    pub(crate) fn info(&mut self, m: impl fmt::Display) -> io::Result<()> {
-        self.colorize(&self.c.info, m)
+    pub(crate) fn info(&mut self, m: impl fmt::Display) -> Result<()> {
+        let c = self.c;
+        self.colorize(&c.info, m)
     }
 
-    pub(crate) fn warn(&mut self, m: impl fmt::Display) -> io::Result<()> {
-        self.colorize(&self.c.warn, m)
+    pub(crate) fn warn(&mut self, m: impl fmt::Display) -> Result<()> {
+        let c = self.c;
+        self.colorize(&c.warn, m)
     }
 
-    pub(crate) fn error(&mut self, m: impl fmt::Display) -> io::Result<()> {
-        self.colorize(&self.c.error, m)
+    pub(crate) fn error(&mut self, m: impl fmt::Display) -> Result<()> {
+        let c = self.c;
+        self.colorize(&c.error, m)
+    }
+
+    fn colorize(&mut self, c: &ColorSpec, m: impl fmt::Display) -> Result<()> {
+        self.colorize_io(c, m).context(Message::WritingOutput)
     }
 
     fn prefix(&mut self) -> io::Result<()> {
@@ -140,7 +152,7 @@ impl<'a> Out<'a> {
         Ok(())
     }
 
-    fn colorize(&mut self, c: &ColorSpec, m: impl fmt::Display) -> io::Result<()> {
+    fn colorize_io(&mut self, c: &ColorSpec, m: impl fmt::Display) -> io::Result<()> {
         self.prefix()?;
         self.o.set_color(c)?;
         writeln!(self.o, "{m}")?;

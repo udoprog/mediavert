@@ -113,7 +113,7 @@ dependencies = [
 name = "audiovert"
 version = "0.0.15"
 dependencies = [
- "anyhow",
+ "because",
  "clap",
  "ignore",
  "jiff",
@@ -134,6 +134,26 @@ name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "because"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13c7830d97a00ca4a33f92895e60127ed5f1dd5539a5d667cc563f9ecd4cf28b"
+dependencies = [
+ "because-macros",
+]
+
+[[package]]
+name = "because-macros"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39e52f1ede889d13369a5e96d4145d3ab332382e3d1555394c76c1356c46e12d"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.10",
+]
 
 [[package]]
 name = "bit-set"
@@ -194,7 +214,7 @@ dependencies = [
 name = "bookvert"
 version = "0.0.15"
 dependencies = [
- "anyhow",
+ "because",
  "clap",
  "ignore",
  "language-tags",
@@ -1141,7 +1161,6 @@ dependencies = [
 name = "mediavert"
 version = "0.0.15"
 dependencies = [
- "anyhow",
  "audiovert",
  "bookvert",
  "clap",

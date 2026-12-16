@@ -8,7 +8,6 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
-use anyhow::{self, Context, Result, bail};
 use clap::Parser;
 use relative_path::RelativePath;
 use termcolor::{ColorChoice, StandardStream};
@@ -16,6 +15,7 @@ use termcolor::{ColorChoice, StandardStream};
 use crate::bitrates::Bitrates;
 use crate::condition::{Condition, FromCondition, ToCondition};
 use crate::config::{ArchiveId, Config, Db, Source};
+use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
 use crate::link::MaybeLink;
 use crate::out::{Colors, Out, blank, error, info, warn};
@@ -163,14 +163,16 @@ pub fn entry(opts: &Audiovert) -> Result<()> {
         }
 
         if !matched {
-            bail!("Cannot set custom bitrate for {}", bitrate.from);
+            return Err(Error::from(Message::CustomBitrate(
+                bitrate.from.to_string(),
+            )));
         }
     }
 
     let trash = match &opts.trash {
         Some(p) => p.clone(),
         None => 'trash: {
-            let mut trash = env::home_dir().context("Get home directory")?;
+            let mut trash = env::home_dir().context(Message::MissingHomeDir)?;
 
             for d in ["trash", "Trash"] {
                 trash.push(d);
@@ -283,7 +285,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
     }
 
     if !tasks.errors.is_empty() && !config.keep_going {
-        bail!("Aborting due to previous errors, use --keep-going to ignore.");
+        return Err(Error::from(Message::AbortingDueToErrors));
     }
 
     if config.verbose {
@@ -443,7 +445,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
 
                             if !config.dry_run {
                                 if let Err(e) = meta.tag_file(to, part_path) {
-                                    error!(o, "{e}");
+                                    error!(o, "{e:#}");
                                     discard_part(&mut o, config, part_path)?;
                                 } else {
                                     *tagged = true;
@@ -500,7 +502,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
                         let result = tasks.db.move_to(&c.source, &c.to_path, kind);
 
                         if let Err(e) = result {
-                            error!(o, "{e}");
+                            error!(o, "{e:#}");
                         } else {
                             c.moved = true;
                         }
@@ -626,7 +628,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
                 trashed.insert(path.to_path_buf());
             }
             Err(e) => {
-                error!(o, "{e}");
+                error!(o, "{e:#}");
                 trash_failed += 1;
             }
         }
@@ -647,7 +649,7 @@ fn run(o: &mut Out<'_>, config: &Config) -> Result<()> {
     }
 
     if !failures.is_empty() {
-        bail!("{}", failures.join(", "));
+        return Err(Error::from(Message::Failures(failures.join(", "))));
     }
 
     Ok(())
@@ -685,17 +687,15 @@ fn move_to_trash(
                 *to = free_trash_path(trash, name, index, taken);
             }
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-                bail!(
-                    "{e}: the trash directory must be on the same filesystem as the source, leaving source in place"
-                );
+                return Err(e).context(Message::TrashCrossesDevices);
             }
-            Err(e) => bail!("{e}: leaving source in place"),
+            Err(e) => return Err(e).context(Message::TrashLink),
         }
     }
 
     if let Err(e) = fs::remove_file(from) {
         let _ = fs::remove_file(&*to);
-        bail!("{e}: failed to remove source, leaving it in place");
+        return Err(e).context(Message::TrashRemoveSource);
     }
 
     Ok(())
@@ -828,18 +828,18 @@ fn write_source_to_stdin(
 ) -> Result<ExitStatus> {
     let contents = archives
         .archive_contents(archive, path)
-        .context("reading source contents")?;
-    let mut child = command.spawn().context("spawning process")?;
+        .context(Message::ReadingSourceContents)?;
+    let mut child = command.spawn().context(Message::SpawningProcess)?;
 
     let written = match child.stdin.take() {
         Some(mut stdin) => stdin
             .write_all(&contents)
             .and_then(|()| stdin.flush())
-            .context("writing to stdin"),
-        None => Err(anyhow::anyhow!("missing stdin")),
+            .context(Message::WritingStdin),
+        None => Err(Error::from(Message::MissingStdin)),
     };
 
-    let status = child.wait().context("waiting for process")?;
+    let status = child.wait().context(Message::WaitingForProcess)?;
 
     // A process which exits early breaks the pipe, its status says why.
     if status.success() {

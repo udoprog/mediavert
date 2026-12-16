@@ -4,7 +4,8 @@
 //!
 //! [`audiovert`]: https://crates.io/crates/audiovert
 
-use anyhow::Result;
+use std::process::ExitCode;
+
 use clap::Parser;
 
 const VERSION: &str = match option_env!("MEDIAVERT_VERSION") {
@@ -20,7 +21,14 @@ pub struct Opts {
     inner: audiovert::cli::Audiovert,
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     let opts = Opts::parse();
-    audiovert::cli::entry(&opts.inner)
+
+    match audiovert::cli::entry(&opts.inner) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", error.report());
+            ExitCode::FAILURE
+        }
+    }
 }

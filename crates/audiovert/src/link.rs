@@ -2,7 +2,7 @@ use core::ops::Deref;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use crate::error::{Context, Message, Result};
 
 /// An element that might be linkable.
 pub(crate) trait Linkable {
@@ -24,7 +24,9 @@ impl Link {
     #[inline]
     pub(crate) fn new(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let abs = path.canonicalize()?;
+        let abs = path
+            .canonicalize()
+            .with_context(|| Message::Canonicalizing(path.to_owned()))?;
         Ok(Self {
             path: path.to_owned(),
             abs,

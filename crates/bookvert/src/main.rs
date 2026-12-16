@@ -4,7 +4,8 @@
 //!
 //! [`bookvert`]: https://crates.io/crates/bookvert
 
-use anyhow::Result;
+use std::process::ExitCode;
+
 use clap::Parser;
 
 const VERSION: &str = match option_env!("MEDIAVERT_VERSION") {
@@ -20,7 +21,14 @@ struct Opts {
     inner: bookvert::cli::Bookvert,
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     let opts = Opts::parse();
-    bookvert::cli::entry(&opts.inner)
+
+    match bookvert::cli::entry(&opts.inner) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", error.report());
+            ExitCode::FAILURE
+        }
+    }
 }

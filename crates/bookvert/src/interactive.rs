@@ -1,4 +1,3 @@
-use anyhow::Result;
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::{Constraint, Layout};
@@ -9,6 +8,7 @@ use ratatui::widgets::{
 use tui_input::Input;
 use tui_input::backend::crossterm::EventHandler;
 
+use crate::error::{Context, Message, Result};
 use crate::state::State;
 use crate::styles::STYLES;
 
@@ -617,14 +617,16 @@ impl App {
                 break false;
             };
 
-            terminal.draw(|frame| match view {
-                View::Volumes(v) => v.draw(state, frame),
-                View::Books(v) => v.draw(state, frame),
-                View::Name(v) => v.draw(state, frame),
-                View::Confirm(v) => v.draw(state, frame),
-            })?;
+            terminal
+                .draw(|frame| match view {
+                    View::Volumes(v) => v.draw(state, frame),
+                    View::Books(v) => v.draw(state, frame),
+                    View::Name(v) => v.draw(state, frame),
+                    View::Confirm(v) => v.draw(state, frame),
+                })
+                .context(Message::DrawingTerminal)?;
 
-            let e = event::read()?;
+            let e = event::read().context(Message::ReadingTerminalEvent)?;
 
             let Event::Key(key) = e else {
                 continue;

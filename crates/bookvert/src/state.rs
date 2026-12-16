@@ -3,9 +3,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use anyhow::{Context, Result};
 use archive::{Archive, Entry, ReaderEntry};
 use relative_path::RelativePathBuf;
+
+use crate::error::{Context, Message, Result};
 
 /// The state of a bookvert session.
 #[derive(Default)]
@@ -115,19 +116,21 @@ impl Book {
                 for page in &self.pages {
                     let path = page.path.to_path(&self.source.path);
 
-                    let file = File::open(&path).with_context(|| path.display().to_string())?;
+                    let file = File::open(&path).with_context(|| Message::Opening(path.clone()))?;
 
                     let mut entry = ReaderEntry::new(&page.path, file);
 
                     if let Err(e) = r(&mut entry) {
-                        return Err(e).context(self.source.path.display().to_string());
+                        return Err(e)
+                            .with_context(|| Message::ReadingPages(self.source.path.clone()));
                     }
                 }
 
                 Ok(())
             }
-            // Archive errors already name the archive.
-            BookSourceType::Archive(archive) => Ok(archive.read(&self.source.path, r)?),
+            BookSourceType::Archive(archive) => archive
+                .read(&self.source.path, r)
+                .with_context(|| Message::ReadingPages(self.source.path.clone())),
         }
     }
 }

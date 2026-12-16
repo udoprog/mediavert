@@ -110,6 +110,8 @@ mod bitrates;
 pub mod cli;
 mod condition;
 mod config;
+mod error;
+pub use self::error::Error;
 mod format;
 mod link;
 mod meta;

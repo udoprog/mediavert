@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
 use jiff::civil::Date;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
@@ -12,6 +11,7 @@ use lofty::probe::Probe;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
 
 use crate::config::{Db, Source};
+use crate::error::{Context, Message, Result};
 use crate::format::Format;
 use crate::out::{Out, blank, info};
 
@@ -35,7 +35,8 @@ impl Parts {
         let file: TaggedFile = match source {
             Source::File { file } => {
                 let path = db.file(*file)?;
-                lofty::read_from_path(path)?
+                lofty::read_from_path(path)
+                    .with_context(|| Message::ReadingAudio(path.to_path_buf()))?
             }
             Source::Archive { archive, path } => {
                 let contents = db.archive_contents(*archive, path)?;
@@ -45,7 +46,9 @@ impl Parts {
                     probe = probe.set_file_type(file_type);
                 }
 
-                probe.read()?
+                probe
+                    .read()
+                    .with_context(|| Message::ReadingAudioInArchive(path.clone()))?
             }
         };
 
@@ -396,10 +399,13 @@ impl Meta {
             return Ok(());
         };
 
-        let mut probe = Probe::open(path)?;
+        let mut probe =
+            Probe::open(path).with_context(|| Message::OpeningAudio(path.to_owned()))?;
         probe = probe.set_file_type(format_file_type(to));
 
-        let mut existing = probe.read()?;
+        let mut existing = probe
+            .read()
+            .with_context(|| Message::OpeningAudio(path.to_owned()))?;
 
         let tag_type = existing.primary_tag_type();
 
@@ -426,7 +432,9 @@ impl Meta {
 
         let mut options = WriteOptions::default();
         options.use_id3v23(true);
-        existing.save_to_path(path, options)?;
+        existing
+            .save_to_path(path, options)
+            .with_context(|| Message::SavingTags(path.to_owned()))?;
         Ok(())
     }
 }

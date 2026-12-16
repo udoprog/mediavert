@@ -10,17 +10,19 @@ use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-use anyhow::{Context, Result, anyhow};
 use archive::Archive;
 use clap::Parser;
 use ignore::WalkBuilder;
 use language_tags::LanguageTag;
 use regex::Regex;
 use relative_path::{RelativePath, RelativePathBuf};
-use termcolor::{ColorSpec, StandardStream, WriteColor};
+use termcolor::{ColorSpec, StandardStream, StandardStreamLock};
+use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::error::{Context, Error, Message, Result};
+use crate::output::Output;
 use crate::state::{BookSource, BookSourceType, PageMetadata};
 use crate::{App, Book, Page, State, Volume};
 
@@ -138,7 +140,7 @@ enum Manga {
 }
 
 impl FromStr for Manga {
-    type Err = anyhow::Error;
+    type Err = Error;
 
     #[inline]
     fn from_str(s: &str) -> Result<Self> {
@@ -146,7 +148,7 @@ impl FromStr for Manga {
             "Yes" => Ok(Manga::Yes),
             "No" => Ok(Manga::No),
             "YesAndRightToLeft" => Ok(Manga::YesAndRightToLeft),
-            _ => Err(anyhow!("Invalid manga value '{}'", s)),
+            _ => Err(Error::from(Message::InvalidManga(s.to_owned()))),
         }
     }
 }
@@ -205,7 +207,7 @@ impl To {
 }
 
 impl FromStr for To {
-    type Err = anyhow::Error;
+    type Err = Error;
 
     #[inline]
     fn from_str(s: &str) -> Result<Self> {
@@ -215,7 +217,7 @@ impl FromStr for To {
             "most-pages" => Ok(To::MostPages),
             "largest" => Ok(To::Largest),
             "smallest" => Ok(To::Smallest),
-            "" => Err(anyhow!("Missing pick target")),
+            "" => Err(Error::from(Message::MissingPickTarget)),
             s => {
                 if let Ok(n) = s.parse::<usize>() {
                     return Ok(To::Index(n));
@@ -226,7 +228,7 @@ impl FromStr for To {
                     None => s,
                 };
 
-                let re = Regex::new(re).with_context(|| anyhow!("Parsing regex '{re}'"))?;
+                let re = Regex::new(re).with_context(|| Message::ParsingRegex(re.to_owned()))?;
                 Ok(To::Regex(re))
             }
         }
@@ -270,12 +272,12 @@ impl Pat {
             let from = from.trim();
 
             if from.is_empty() {
-                let to = to.trim().parse()?;
+                let to = parse_number(to.trim())?;
                 return Ok(Some(Pat::RangeToInclusive(to)));
             }
 
-            let from = from.parse()?;
-            let to = to.trim().parse()?;
+            let from = parse_number(from)?;
+            let to = parse_number(to.trim())?;
             return Ok(Some(Pat::RangeInclusive(from, to)));
         };
 
@@ -288,17 +290,17 @@ impl Pat {
                     return Ok(Some(Pat::Full));
                 }
 
-                let to = to.parse()?;
+                let to = parse_number(to)?;
                 return Ok(Some(Pat::RangeTo(to)));
             }
 
-            let from = from.parse()?;
+            let from = parse_number(from)?;
 
             if to.is_empty() {
                 return Ok(Some(Pat::RangeOpen(from)));
             }
 
-            let to = to.parse()?;
+            let to = parse_number(to)?;
             return Ok(Some(Pat::Range(from, to)));
         };
 
@@ -324,7 +326,7 @@ impl Pat {
 }
 
 impl FromStr for Pat {
-    type Err = anyhow::Error;
+    type Err = Error;
 
     #[inline]
     fn from_str(s: &str) -> Result<Self> {
@@ -333,7 +335,7 @@ impl FromStr for Pat {
         if let Some(s) = s.strip_prefix('/')
             && let Some(s) = s.strip_suffix('/')
         {
-            let regex = Regex::new(s)?;
+            let regex = Regex::new(s).with_context(|| Message::ParsingRegex(s.to_owned()))?;
             return Ok(Pat::Regex(regex));
         }
 
@@ -345,7 +347,7 @@ impl FromStr for Pat {
             return Ok(Pat::Full);
         }
 
-        let regex = Regex::new(s)?;
+        let regex = Regex::new(s).with_context(|| Message::ParsingRegex(s.to_owned()))?;
         Ok(Pat::Regex(regex))
     }
 }
@@ -394,7 +396,7 @@ impl Picker {
             let result = self.parse_one(p.trim());
 
             if predicates.len() > 1 {
-                result.with_context(|| anyhow!("Parsing '{p}'"))?;
+                result.with_context(|| Message::ParsingPredicate((*p).to_owned()))?;
             } else {
                 result?;
             }
@@ -407,25 +409,25 @@ impl Picker {
     /// range or a `/regex/`.
     fn parse_one(&mut self, p: &str) -> Result<()> {
         if p.is_empty() {
-            return Err(anyhow!("Empty pick predicate"));
+            return Err(Error::from(Message::EmptyPickPredicate));
         }
 
         if p.starts_with('/') {
-            let end = regex_end(p).context("Missing closing '/' in regex")?;
+            let end = regex_end(p).context(Message::MissingRegexEnd)?;
             let re = &p[1..end];
             let rest = p[end + 1..].trim();
 
             if rest.is_empty() {
-                let re = Regex::new(re).with_context(|| anyhow!("Parsing regex '{re}'"))?;
+                let re = Regex::new(re).with_context(|| Message::ParsingRegex(re.to_owned()))?;
                 self.catch_all.push(To::Regex(re));
                 return Ok(());
             }
 
             let Some(to) = rest.strip_prefix('=') else {
-                return Err(anyhow!("Expected '=' after regex, found '{rest}'"));
+                return Err(Error::from(Message::ExpectedEquals(rest.to_owned())));
             };
 
-            let re = Regex::new(re).with_context(|| anyhow!("Parsing regex '{re}'"))?;
+            let re = Regex::new(re).with_context(|| Message::ParsingRegex(re.to_owned()))?;
             let to = to.trim().parse()?;
             self.matches.push(Match {
                 from: Pat::Regex(re),
@@ -457,9 +459,7 @@ impl Picker {
         if let Ok(Some(pat)) = Pat::parse_range(p)
             && !matches!(pat, Pat::Single(..))
         {
-            return Err(anyhow!(
-                "Range '{p}' has no target, use something like '{p}=first'"
-            ));
+            return Err(Error::from(Message::RangeWithoutTarget(p.to_owned())));
         }
 
         self.catch_all.push(p.parse()?);
@@ -482,6 +482,11 @@ impl Picker {
 
         None
     }
+}
+
+fn parse_number(s: &str) -> Result<u32> {
+    s.parse()
+        .with_context(|| Message::ParsingNumber(s.to_owned()))
 }
 
 /// Returns the index of the '/' closing a regex that starts at the beginning
@@ -513,7 +518,7 @@ fn split_predicates(input: &str) -> Result<Vec<&str>> {
     while let Some(c) = input[i..].chars().next() {
         match c {
             '/' if regex_may_open => {
-                let end = regex_end(&input[i..]).context("Missing closing '/' in regex")?;
+                let end = regex_end(&input[i..]).context(Message::MissingRegexEnd)?;
                 i += end + 1;
                 regex_may_open = false;
                 continue;
@@ -587,7 +592,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
     for pat in &opts.pick {
         picker
             .parse(pat)
-            .with_context(|| anyhow!("Parsing pick predicate '{}'", pat))?;
+            .with_context(|| Message::ParsingPickPredicate(pat.clone()))?;
     }
 
     let mut files = Vec::new();
@@ -603,7 +608,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             .build();
 
         for p in walk {
-            let entry = p?;
+            let entry = p.with_context(|| Message::Walking(from_path.clone()))?;
 
             let Some(ty) = entry.file_type() else {
                 continue;
@@ -634,7 +639,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
     files.sort();
 
     let o = StandardStream::stdout(termcolor::ColorChoice::Auto);
-    let mut o = o.lock();
+    let mut o = Output(o.lock());
 
     let mut books = BTreeMap::<BookLocation, _>::new();
     let mut by_number = BTreeMap::<_, Vec<_>>::new();
@@ -686,7 +691,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
 
         let metadata = match fs::metadata(from) {
             Ok(m) => PageMetadata { size: m.len() },
-            Err(e) => return Err(e).context(from.display().to_string()),
+            Err(e) => return Err(e).with_context(|| Message::ReadingMetadata(from.clone())),
         };
 
         book.pages.push(Page {
@@ -796,10 +801,10 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
     }
 
     let e = StandardStream::stderr(termcolor::ColorChoice::Auto);
-    let mut e = e.lock();
+    let mut e = Output(e.lock());
 
     for (location, book) in books {
-        let write_location = |e: &mut dyn WriteColor| -> io::Result<()> {
+        let write_location = |e: &mut StandardStreamLock<'_>| -> io::Result<()> {
             match &location {
                 BookLocation::Directory { dir } => write!(e, "{}", dir.display()),
                 BookLocation::Archive { path, dir, .. } if dir.as_str().is_empty() => {
@@ -813,7 +818,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             e.set_color(&warn_col)?;
             write!(e, "[skipped] ")?;
             e.reset()?;
-            write_location(&mut e)?;
+            e.with(write_location)?;
             writeln!(e, ": no volume number")?;
         }
 
@@ -821,7 +826,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             e.set_color(&warn_col)?;
             write!(e, "[warning] ")?;
             e.reset()?;
-            write_location(&mut e)?;
+            e.with(write_location)?;
             write!(e, ": several numbers in name (")?;
 
             for (i, n) in book.numbers.iter().enumerate() {
@@ -968,17 +973,17 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
         }
 
         if is_error {
-            return Err(anyhow!("Aborting due to non-interactive errors."));
+            return Err(Error::from(Message::NonInteractiveErrors));
         }
     } else {
         let mut app = App::default();
 
         if !app.run(&mut state)? {
-            return Err(anyhow!("Aborting due to user cancellation."));
+            return Err(Error::from(Message::UserCancelled));
         }
     }
 
-    let volume_name = state.name.context("No name specified for volume")?;
+    let volume_name = state.name.context(Message::MissingVolumeName)?;
 
     let volume_digits = if opts.volume_digits == 0 {
         let max = state.volumes.iter().map(|v| v.number).max().unwrap_or(0);
@@ -1032,8 +1037,7 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             width = volume_digits
         )?;
 
-        let comic_info =
-            config_info(opts, &volume_name, c, book).context("ComicInfo.xml generation")?;
+        let comic_info = config_info(opts, &volume_name, c, book).context(Message::ComicInfo)?;
 
         if opts.verbose {
             o.set_color(&ok_col)?;
@@ -1064,22 +1068,21 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
             size = sink.len;
         } else {
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).with_context(|| {
-                    anyhow!("Failed to create parent directory {}", parent.display())
-                })?;
+                fs::create_dir_all(parent)
+                    .with_context(|| Message::CreatingParentDir(parent.to_owned()))?;
             }
 
             let p = PartFile::create(&target)?;
             let (w, m) = write_book(BufWriter::new(&p.file), &comic_info, book)
-                .with_context(|| anyhow!("Failed to write file {}", p.path.display()))?;
+                .with_context(|| Message::WritingFile(p.path.clone()))?;
             w.into_inner()
                 .map_err(|e| e.into_error())
-                .with_context(|| anyhow!("Failed to write file {}", p.path.display()))?;
+                .with_context(|| Message::WritingFile(p.path.clone()))?;
             missing = m;
             size = p
                 .file
                 .metadata()
-                .with_context(|| p.path.display().to_string())?
+                .with_context(|| Message::ReadingMetadata(p.path.clone()))?
                 .len();
             part = Some(p);
         }
@@ -1121,8 +1124,8 @@ pub fn entry(opts: &Bookvert) -> Result<()> {
 
     match failed {
         0 => Ok(()),
-        1 => Err(anyhow!("1 volume failed")),
-        n => Err(anyhow!("{n} volumes failed")),
+        1 => Err(Error::from(Message::OneVolumeFailed)),
+        n => Err(Error::from(Message::VolumesFailed(n))),
     }
 }
 
@@ -1135,7 +1138,7 @@ where
     let mut w = ZipWriter::new(out);
 
     match write_entries(&mut w, comic_info, book) {
-        Ok(missing) => Ok((w.finish()?, missing)),
+        Ok(missing) => Ok((w.finish().context(Message::FinishingArchive)?, missing)),
         Err(e) => {
             // Dropping the writer would finalize the archive and print any
             // failure to stderr, but the partial output is discarded anyway.
@@ -1157,8 +1160,10 @@ where
         .compression_method(CompressionMethod::Stored)
         .unix_permissions(0o644);
 
-    w.start_file("ComicInfo.xml", options)?;
-    w.write_all(comic_info.as_bytes())?;
+    w.start_file("ComicInfo.xml", options)
+        .context(Message::WritingEntry("ComicInfo.xml"))?;
+    w.write_all(comic_info.as_bytes())
+        .context(Message::WritingEntry("ComicInfo.xml"))?;
 
     let mut pages_by_path = book
         .pages
@@ -1170,7 +1175,7 @@ where
     // Get the number of page digits needed to fit all pages.
     let page_digits = book.pages.len().max(1).ilog10() as usize + 1;
 
-    let mut err = None::<anyhow::Error>;
+    let mut err = None::<ZipError>;
     let mut contents = Vec::new();
 
     book.read(&mut |e| {
@@ -1192,7 +1197,7 @@ where
         let name = format!("p{index:0width$}.{}", page.ext, width = page_digits);
 
         if let Err(e) = w.start_file(&name, options) {
-            err = Some(e.into());
+            err = Some(e);
             return Ok(());
         }
 
@@ -1205,7 +1210,7 @@ where
     })?;
 
     if let Some(e) = err {
-        return Err(e).context("Error while reading book pages");
+        return Err(e).context(Message::ReadingBookPages);
     }
 
     Ok(pages_by_path.into_values().map(|(_, page)| page).collect())
@@ -1255,8 +1260,7 @@ impl PartFile {
         let mut path = target.to_owned();
         path.add_extension("part");
 
-        let file = File::create(&path)
-            .with_context(|| anyhow!("Failed to create file {}", path.display()))?;
+        let file = File::create(&path).with_context(|| Message::CreatingFile(path.clone()))?;
 
         Ok(Self {
             path,
@@ -1269,14 +1273,11 @@ impl PartFile {
     fn commit(mut self, target: &Path) -> Result<()> {
         self.file
             .sync_all()
-            .with_context(|| anyhow!("Failed to write file {}", self.path.display()))?;
+            .with_context(|| Message::WritingFile(self.path.clone()))?;
 
-        fs::rename(&self.path, target).with_context(|| {
-            anyhow!(
-                "Failed to rename {} to {}",
-                self.path.display(),
-                target.display()
-            )
+        fs::rename(&self.path, target).with_context(|| Message::Renaming {
+            from: self.path.clone(),
+            to: target.to_owned(),
         })?;
 
         self.committed = true;
@@ -1345,7 +1346,12 @@ fn volume_number(input: &str) -> (Option<u32>, Vec<u32>) {
 }
 
 /// Generates ComicInfo.xml content if any metadata options are provided.
-fn config_info(opts: &Bookvert, name: &str, volume: &Volume, book: &Book) -> Result<String> {
+fn config_info(
+    opts: &Bookvert,
+    name: &str,
+    volume: &Volume,
+    book: &Book,
+) -> Result<String, fmt::Error> {
     let mut o = String::new();
 
     writeln!(o, "<?xml version=\"1.0\" encoding=\"utf-8\"?>")?;

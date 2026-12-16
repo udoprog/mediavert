@@ -82,7 +82,8 @@
 //! [manual]: https://udoprog.github.io/mediavert/#/manual/
 //! [installing]: https://udoprog.github.io/mediavert/#/manual/installing
 
-use anyhow::Result;
+use std::process::ExitCode;
+
 use clap::{Parser, Subcommand};
 
 #[derive(Subcommand)]
@@ -104,11 +105,19 @@ struct Opts {
     command: Command,
 }
 
-fn main() -> Result<()> {
+fn main() -> ExitCode {
     let opts = Opts::parse();
 
-    match opts.command {
-        Command::Books(opts) => bookvert::cli::entry(&opts),
-        Command::Audio(opts) => audiovert::cli::entry(&opts),
+    let reported = match opts.command {
+        Command::Books(opts) => bookvert::cli::entry(&opts).map_err(|e| e.report().to_string()),
+        Command::Audio(opts) => audiovert::cli::entry(&opts).map_err(|e| e.report().to_string()),
+    };
+
+    match reported {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(report) => {
+            eprintln!("{report}");
+            ExitCode::FAILURE
+        }
     }
 }

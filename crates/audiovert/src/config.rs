@@ -6,12 +6,12 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
 use archive::Archive;
 use relative_path::{Component, RelativePath, RelativePathBuf};
 
 use crate::bitrates::Bitrates;
 use crate::condition::Condition;
+use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
 use crate::link::{Link, Linkable, MaybeLink};
 use crate::meta;
@@ -81,7 +81,7 @@ impl Config {
                 .build();
 
             for f in walk {
-                let entry = f?;
+                let entry = f.with_context(|| Message::Walking(walk_path.clone()))?;
 
                 let walked = entry.path();
 
@@ -89,7 +89,11 @@ impl Config {
                     continue;
                 }
 
-                if !walked_files.insert(walked.canonicalize()?) {
+                let canonical = walked
+                    .canonicalize()
+                    .with_context(|| Message::Canonicalizing(walked.to_owned()))?;
+
+                if !walked_files.insert(canonical) {
                     continue;
                 }
 
@@ -116,7 +120,8 @@ impl Config {
                             Ok(())
                         },
                         &mut |_| {},
-                    )?;
+                    )
+                    .with_context(|| Message::ReadingArchive(walked.to_owned()))?;
                 } else {
                     let file = tasks.db.push_file(Link::new(walked)?);
                     let source = Source::File { file };
@@ -398,7 +403,8 @@ fn normalize(path: &Path) -> Result<PathBuf> {
         }
 
         let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
-            let mut out = std::path::absolute(current)?;
+            let mut out = std::path::absolute(current)
+                .with_context(|| Message::MakingAbsolute(current.to_owned()))?;
             out.extend(rest.iter().rev());
             return Ok(out);
         };
@@ -426,7 +432,11 @@ pub(crate) struct SourceArchive {
 impl SourceArchive {
     /// Get the contents of a file inside the archive.
     pub(crate) fn contents(&self, path: &RelativePath) -> Result<Vec<u8>> {
-        match self.kind.contents(&self.path, path)? {
+        match self
+            .kind
+            .contents(&self.path, path)
+            .with_context(|| Message::ReadingArchive(self.path.to_path_buf()))?
+        {
             Some(contents) => Ok(contents),
             None => Err(self.not_found(path)),
         }
@@ -436,28 +446,35 @@ impl SourceArchive {
     fn read_audio(&self) -> Result<HashMap<RelativePathBuf, Vec<u8>>> {
         let mut entries = HashMap::new();
 
-        self.kind.read(&self.path, &mut |e| {
-            let Some(path) = e.path() else {
-                return Ok(());
-            };
+        self.kind
+            .read(&self.path, &mut |e| {
+                let Some(path) = e.path() else {
+                    return Ok(());
+                };
 
-            // The first entry of a duplicated name wins, as with `contents`.
-            if path.extension().and_then(Format::from_ext).is_none() || entries.contains_key(path) {
-                return Ok(());
-            }
+                // The first entry of a duplicated name wins, as with `contents`.
+                if path.extension().and_then(Format::from_ext).is_none()
+                    || entries.contains_key(path)
+                {
+                    return Ok(());
+                }
 
-            let path = path.to_owned();
-            let mut contents = Vec::new();
-            e.read_to_end(&mut contents)?;
-            entries.insert(path, contents);
-            Ok(())
-        })?;
+                let path = path.to_owned();
+                let mut contents = Vec::new();
+                e.read_to_end(&mut contents)?;
+                entries.insert(path, contents);
+                Ok(())
+            })
+            .with_context(|| Message::ReadingArchive(self.path.to_path_buf()))?;
 
         Ok(entries)
     }
 
-    fn not_found(&self, path: &RelativePath) -> anyhow::Error {
-        anyhow!("not found in archive: {}: {path}", self.path.display())
+    fn not_found(&self, path: &RelativePath) -> Error {
+        Error::from(Message::NotFoundInArchive {
+            archive: self.path.to_path_buf(),
+            path: path.to_owned(),
+        })
     }
 }
 
@@ -517,7 +534,7 @@ impl Db {
     #[inline]
     pub(crate) fn file(&self, id: FileId) -> Result<&Link> {
         let Some(file) = self.files.get(id.0) else {
-            return Err(anyhow!("invalid file id: {id}"));
+            return Err(Error::from(Message::InvalidFileId(id)));
         };
 
         Ok(file)
@@ -527,7 +544,7 @@ impl Db {
     #[inline]
     pub(crate) fn archive(&self, id: ArchiveId) -> Result<&SourceArchive> {
         let Some(archive) = self.archives.get(id.0) else {
-            return Err(anyhow!("invalid archive id: {id}"));
+            return Err(Error::from(Message::InvalidArchiveId(id)));
         };
 
         Ok(archive)
@@ -590,7 +607,7 @@ impl Db {
                 let file = self.file(*file)?;
 
                 let Ok(suffix) = file.strip_prefix(base) else {
-                    bail!("invalid base path");
+                    return Err(Error::from(Message::InvalidBasePath));
                 };
 
                 to_path.push(suffix);
@@ -599,7 +616,7 @@ impl Db {
                 let archive = self.archive(*archive)?;
 
                 let Ok(suffix) = archive.path.strip_prefix(base) else {
-                    bail!("invalid base path");
+                    return Err(Error::from(Message::InvalidBasePath));
                 };
 
                 if let Some(parent) = suffix.parent() {
@@ -614,7 +631,7 @@ impl Db {
                     match c {
                         Component::CurDir => {}
                         Component::ParentDir => {
-                            panic!("invalid path in archive: {path}");
+                            return Err(Error::from(Message::InvalidArchivePath(path.clone())));
                         }
                         Component::Normal(s) => {
                             to_path.push(s);
@@ -635,7 +652,9 @@ impl Db {
                 Ok(file.path().to_owned())
             }
             Source::Archive { archive, path } => {
-                let archive = self.archive(*archive).context("no archive directory")?;
+                let archive = self
+                    .archive(*archive)
+                    .context(Message::NoArchiveDirectory)?;
 
                 let mut to_path = archive.path.path().to_owned();
 
@@ -649,7 +668,7 @@ impl Db {
                     match c {
                         Component::CurDir => {}
                         Component::ParentDir => {
-                            panic!("invalid path in archive: {path}");
+                            return Err(Error::from(Message::InvalidArchivePath(path.clone())));
                         }
                         Component::Normal(s) => {
                             to_path.push(s);
@@ -665,11 +684,11 @@ impl Db {
     pub(crate) fn move_to(&self, source: &Source, to: &Path, kind: TransferKind) -> Result<()> {
         match source {
             Source::Archive { archive, path } => match kind {
-                TransferKind::Link => bail!("cannot link from archive"),
-                TransferKind::Move => bail!("cannot move from archive"),
+                TransferKind::Link => return Err(Error::from(Message::LinkFromArchive)),
+                TransferKind::Move => return Err(Error::from(Message::MoveFromArchive)),
                 TransferKind::Copy => {
                     let contents = self.archive_contents(*archive, path)?;
-                    fs::write(to, contents).context("writing file")?;
+                    fs::write(to, contents).context(Message::WritingFile)?;
                 }
             },
             Source::File { file } => {
@@ -677,13 +696,13 @@ impl Db {
 
                 match kind {
                     TransferKind::Link => {
-                        fs::hard_link(file, to).context("creating hard link")?;
+                        fs::hard_link(file, to).context(Message::CreatingHardLink)?;
                     }
                     TransferKind::Move => {
-                        fs::rename(file, to).context("moving file")?;
+                        fs::rename(file, to).context(Message::MovingFile)?;
                     }
                     TransferKind::Copy => {
-                        fs::copy(file, to).context("copying file")?;
+                        fs::copy(file, to).context(Message::CopyingFile)?;
                     }
                 }
             }
