@@ -22,4 +22,4 @@ regex = "1.12.2"
 zip.workspace = true
 relative-path.workspace = true
 because = "0.2.2"
-fanfare = { version = "0.3.0", default-features = false, features = ["clap"] }
+fanfare = { version = "0.3.3", default-features = false, features = ["clap"] }
