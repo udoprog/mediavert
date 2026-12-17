@@ -1,6 +1,6 @@
 [package]
 name = "mediavert"
-version = "0.0.15"
+version = "0.0.16"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 description = "A tool to perform batch conversion of media"
@@ -12,7 +12,7 @@ keywords = ["cbz", "cli", "tui"]
 categories = ["command-line-utilities"]
 
 [dependencies]
-bookvert = { path = "../bookvert", version = "0.0.15" }
-audiovert = { path = "../audiovert", version = "0.0.15" }
+bookvert = { path = "../bookvert", version = "0.0.16" }
+audiovert = { path = "../audiovert", version = "0.0.16" }
 clap.workspace = true
 fanfare = { version = "0.3.3", default-features = false, features = ["clap"] }
