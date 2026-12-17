@@ -18,7 +18,13 @@ config = { name = "mediavert", repo = "udoprog/mediavert", platforms = ["x86_64-
 # images its pages embed, and compiled in through build.rs.
 [[module]]
 package = "trug-manual"
-version = "0.3.0"
+version = "0.4.1"
 root = ".."
 read = ["manual/**/*.md", "doc/**"]
 config = { source = "manual", blob = "https://github.com/udoprog/mediavert/blob/main/" }
+
+[[module]]
+package = "trug-icons"
+version = "0.2.1"
+read = ["icons/*.svg", "pkg:sockel/brands/github/*.svg"]
+config = { sets = { "sockel:github" = ["GitHub_Invertocat_Black", "GitHub_Invertocat_White"] } }
