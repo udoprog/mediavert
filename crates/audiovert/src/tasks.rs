@@ -55,8 +55,6 @@ impl fmt::Display for TransferKind {
 pub(crate) enum TaskKind {
     /// Convert from one format to another.
     Convert {
-        /// Path of a partially converted file.
-        part_path: PathBuf,
         /// Format to convert to.
         to: Format,
     },
@@ -91,6 +89,10 @@ pub(crate) struct Task {
     pub(crate) kind: TaskKind,
     pub(crate) source: Source,
     pub(crate) to_path: PathBuf,
+    /// What is to be `to_path` until it is complete.
+    pub(crate) part_path: PathBuf,
+    /// The destination exists, and is to be replaced.
+    pub(crate) replaces: bool,
     /// The destination already exists, so only `pre_remove` is left to do.
     pub(crate) exists: bool,
     /// Set once the destination is in place.

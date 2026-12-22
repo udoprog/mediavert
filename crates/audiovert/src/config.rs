@@ -4,6 +4,7 @@ use core::fmt;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use archive::Archive;
@@ -11,6 +12,7 @@ use fanfare::Scope;
 use relative_path::{Component, RelativePath, RelativePathBuf};
 
 use crate::bitrates::Bitrates;
+use crate::cli::RunCommand;
 use crate::condition::Condition;
 use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
@@ -23,6 +25,7 @@ pub(crate) struct Config {
     pub(crate) bitrates: Bitrates,
     pub(crate) conversion: Vec<Condition>,
     pub(crate) dry_run: bool,
+    pub(crate) run_command: RunCommand,
     pub(crate) ffmpeg: PathBuf,
     pub(crate) force: bool,
     pub(crate) forced_bitrates: HashSet<Format>,
@@ -270,22 +273,22 @@ impl Config {
                             }
                         }
 
-                        let exists;
+                        let found = to_path.exists();
+                        let exists = found && !self.force;
+                        let replaces = found && self.force;
 
-                        if to_path.exists() {
-                            if !self.force {
-                                tasks.already_exists.push(Exists {
-                                    source: source.clone(),
-                                    path: to_path.clone(),
-                                });
-                                exists = true;
-                            } else {
-                                pre_remove.push(("existing destination", to_path.clone()));
-                                exists = false;
-                            }
-                        } else {
-                            exists = false;
-                        };
+                        if exists {
+                            tasks.already_exists.push(Exists {
+                                source: source.clone(),
+                                path: to_path.clone(),
+                            });
+                        }
+
+                        let part_path = to_path.with_added_extension(&self.part_ext);
+
+                        if part_path.exists() {
+                            pre_remove.push(("partial file", part_path.clone()));
+                        }
 
                         let kind = if from == to && !self.forced_bitrates.contains(&from) {
                             TaskKind::Transfer {
@@ -301,19 +304,15 @@ impl Config {
                                 },
                             }
                         } else {
-                            let part_path = to_path.with_added_extension(&self.part_ext);
-
-                            if part_path.exists() {
-                                pre_remove.push(("partial file", part_path.clone()));
-                            }
-
-                            TaskKind::Convert { part_path, to }
+                            TaskKind::Convert { to }
                         };
 
                         tasks.tasks.push(Task {
                             kind,
                             source: source.clone(),
                             to_path,
+                            part_path,
+                            replaces,
                             exists,
                             completed: exists && pre_remove.is_empty(),
                             pre_remove,
@@ -324,6 +323,19 @@ impl Config {
         }
 
         Ok(())
+    }
+}
+
+/// Rename `part_path` to `to`, replacing it in one step if it exists.
+pub(crate) fn replace(part_path: &Path, to: &Path) -> Result<()> {
+    fs::rename(part_path, to).with_context(|| Message::RenamingFile(part_path.to_owned()))?;
+
+    // Renaming does nothing if both paths are links to the same file.
+    match fs::remove_file(part_path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| Message::RemovingFile(part_path.to_owned()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -625,31 +637,52 @@ impl Db {
         }
     }
 
-    pub(crate) fn move_to(&self, source: &Source, to: &Path, kind: TransferKind) -> Result<()> {
-        match source {
-            Source::Archive { archive, path } => match kind {
-                TransferKind::Link => return Err(Error::from(Message::LinkFromArchive)),
-                TransferKind::Move => return Err(Error::from(Message::MoveFromArchive)),
-                TransferKind::Copy => {
-                    let contents = self.archive_contents(*archive, path)?;
-                    fs::write(to, contents).context(Message::WritingFile)?;
-                }
-            },
-            Source::File { file } => {
-                let file = self.file(*file)?;
+    /// Hard link the source to `to`, which must not exist.
+    pub(crate) fn link_to(&self, source: &Source, to: &Path) -> Result<()> {
+        let Some(file) = self.as_file(source)? else {
+            return Err(Error::from(Message::LinkFromArchive));
+        };
 
-                match kind {
-                    TransferKind::Link => {
-                        fs::hard_link(file, to).context(Message::CreatingHardLink)?;
-                    }
-                    TransferKind::Move => {
-                        fs::rename(file, to).context(Message::MovingFile)?;
-                    }
-                    TransferKind::Copy => {
-                        fs::copy(file, to).context(Message::CopyingFile)?;
-                    }
-                }
+        fs::hard_link(file, to).context(Message::CreatingHardLink)?;
+        Ok(())
+    }
+
+    /// Copy the source to `to`.
+    pub(crate) fn copy_to(&self, source: &Source, to: &Path) -> Result<()> {
+        match source {
+            Source::Archive { archive, path } => {
+                let contents = self.archive_contents(*archive, path)?;
+                fs::write(to, contents).context(Message::WritingFile)?;
             }
+            Source::File { file } => {
+                fs::copy(self.file(*file)?, to).context(Message::CopyingFile)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Move the source to `to`, replacing it if it exists.
+    pub(crate) fn move_to(&self, source: &Source, to: &Path, part_path: &Path) -> Result<()> {
+        let Some(file) = self.as_file(source)? else {
+            return Err(Error::from(Message::MoveFromArchive));
+        };
+
+        fs::rename(file, to).context(Message::MovingFile)?;
+
+        if fs::symlink_metadata(file).is_err() {
+            return Ok(());
+        }
+
+        // Renaming does nothing if both paths are links to the same file. They
+        // might even be the same directory entry, so the source can't just be
+        // removed. Moving it aside first is safe in both cases.
+        fs::rename(file, part_path).context(Message::MovingFile)?;
+
+        if let Err(e) = replace(part_path, to) {
+            fs::rename(part_path, file)
+                .with_context(|| Message::RenamingFile(part_path.to_owned()))?;
+            return Err(e);
         }
 
         Ok(())

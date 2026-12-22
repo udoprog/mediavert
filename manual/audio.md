@@ -122,9 +122,11 @@ formats listed in `--bitrates` even when the source is already in that format.
 
 ## Safe writes and non-destructive cleanup
 
-* **Temporary `.part` files:** conversions write to `<target>.part`
-  (customizable with `--part-ext`) and rename the file into place only after
-  `ffmpeg` and tagging succeed. Leftover `.part` files from interrupted runs
+* **Temporary `.part` files:** conversions, links and copies are made as
+  `<target>.part` (customizable with `--part-ext`) and renamed into place only
+  once they are complete, for a conversion after `ffmpeg` and tagging succeed.
+  With `--force`, an existing file is replaced by that rename, so it is left as
+  it was if anything fails. Leftover `.part` files from interrupted runs
   are cleaned up automatically on the next run.
 * **Trash instead of delete:** source files are never deleted. Pass
   `--trash-source` / `-r` to move source files to a trash folder (`--trash`,

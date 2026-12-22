@@ -14,7 +14,7 @@ use fanfare::{Data, Diagnostic, Exit, List, Scope, Text};
 
 use crate::bitrates::Bitrates;
 use crate::condition::{Condition, FromCondition, ToCondition};
-use crate::config::{Config, Db, Source};
+use crate::config::{Config, Db, Source, replace};
 use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
 use crate::meta::Meta;
@@ -109,14 +109,13 @@ pub struct Audiovert {
     /// Path to ffmpeg binary to use when performing conversions.
     #[arg(long, default_value = "ffmpeg")]
     ffmpeg_bin: PathBuf,
-    /// The extension to use for partial conversion files.
+    /// The extension to use for partial files.
     ///
-    /// These are used in place of the target file during conversion, and
-    /// renamed once conversion has been verified to be successful.
+    /// These are used in place of the target file while it is converted, linked
+    /// or copied, and renamed once that has been verified to be successful.
     ///
-    /// If these files are encountered during future conversions, they will be
-    /// removed.
-    #[arg(long, default_value = PART)]
+    /// If these files are encountered during future runs, they will be removed.
+    #[arg(long, default_value = PART, value_parser = parse_part_ext)]
     part_ext: String,
     /// Paths to process.
     paths: Vec<PathBuf>,
@@ -127,6 +126,18 @@ impl Audiovert {
     pub fn is_dry_run(&self) -> bool {
         self.dry_run
     }
+}
+
+fn parse_part_ext(ext: &str) -> Result<String, &'static str> {
+    if ext.is_empty() {
+        return Err("must not be empty");
+    }
+
+    if ext.contains(['/', '\\']) {
+        return Err("must not contain a path separator");
+    }
+
+    Ok(ext.to_owned())
 }
 
 /// Entry for `audiovert`, reporting what it does to `scope`.
@@ -191,6 +202,7 @@ pub fn entry(scope: &Scope, opts: &Audiovert) -> Result<()> {
         bitrates,
         conversion: opts.conversion.clone(),
         dry_run: opts.dry_run,
+        run_command,
         ffmpeg: opts.ffmpeg_bin.clone(),
         force: opts.force,
         forced_bitrates,
@@ -411,23 +423,44 @@ fn run_task(
 
     make_dir(scope, config, &task.to_path)?;
 
-    match &task.kind {
-        TaskKind::Convert { part_path, to } => {
-            let result = convert(scope, config, db, meta, task, part_path, *to);
+    let part_path = &task.part_path;
 
-            if result.is_err() {
-                discard_part(scope, config, part_path);
-            }
+    let replacing = if task.replaces {
+        ", replacing the existing file"
+    } else {
+        ""
+    };
 
-            result?;
-            scope.result(format_args!("converted from {source}"));
+    match task.kind {
+        TaskKind::Convert { to } => {
+            write_through_part(scope, config, part_path, &task.to_path, || {
+                convert(scope, config, db, meta, task, to)
+            })?;
+
+            scope.result(format_args!("converted from {source}{replacing}"));
         }
         TaskKind::Transfer { kind } => {
-            if !config.dry_run {
-                db.move_to(&task.source, &task.to_path, *kind)?;
+            let from = &task.source;
+
+            match kind {
+                TransferKind::Move if config.dry_run => {}
+                TransferKind::Move => db.move_to(from, &task.to_path, part_path)?,
+                TransferKind::Copy | TransferKind::Link => {
+                    write_through_part(scope, config, part_path, &task.to_path, || {
+                        if config.dry_run {
+                            return Ok(());
+                        }
+
+                        if matches!(kind, TransferKind::Link) {
+                            db.link_to(from, part_path)
+                        } else {
+                            db.copy_to(from, part_path)
+                        }
+                    })?;
+                }
             }
 
-            scope.result(format_args!("{kind} from {source}"));
+            scope.result(format_args!("{kind} from {source}{replacing}"));
         }
     }
 
@@ -437,17 +470,46 @@ fn run_task(
     Ok(())
 }
 
-/// Converts the source of `task` into `part_path`, tags it if that is not
-/// left to ffmpeg, and renames it to the destination.
+/// Has `write` make `part_path`, and renames that to `to_path`.
+///
+/// An existing `to_path` is replaced in one step, so it is left as it was if
+/// anything fails.
+fn write_through_part(
+    scope: &Scope,
+    config: &Config,
+    part_path: &Path,
+    to_path: &Path,
+    write: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let result = write().and_then(|()| {
+        scope.step("renaming").run(|_| {
+            if config.dry_run {
+                return Ok(());
+            }
+
+            replace(part_path, to_path)
+        })
+    });
+
+    if result.is_err() {
+        discard_part(scope, config, part_path);
+    }
+
+    result
+}
+
+/// Converts the source of `task` into its partial file, and tags it if that is
+/// not left to ffmpeg.
 fn convert(
     scope: &Scope,
     config: &Config,
     db: &Db,
     meta: &HashMap<Source, Meta>,
     task: &Task,
-    part_path: &Path,
     to: Format,
 ) -> Result<()> {
+    let part_path = &task.part_path;
+
     scope
         .step("ffmpeg")
         .run(|scope| ffmpeg(scope, config, db, &task.source, part_path, to))?;
@@ -468,14 +530,7 @@ fn convert(
         }
     }
 
-    scope.step("renaming").run(|_| -> Result<()> {
-        if config.dry_run {
-            return Ok(());
-        }
-
-        fs::rename(part_path, &task.to_path)
-            .with_context(|| Message::RenamingFile(part_path.to_owned()))
-    })
+    Ok(())
 }
 
 fn ffmpeg(
@@ -527,7 +582,7 @@ fn ffmpeg(
         .program(command.get_program(), command.get_args())
         .start();
 
-    let (output, written) = run_command(&mut command, contents.as_deref())
+    let (output, written) = (config.run_command)(&mut command, contents.as_deref())
         .with_context(|| Message::Running(config.ffmpeg.clone()))?;
 
     process.output(&output.stdout);
@@ -543,6 +598,10 @@ fn ffmpeg(
     written.context(Message::WritingStdin)?;
     Ok(())
 }
+
+/// How a command is run, see [`run_command`].
+pub(crate) type RunCommand =
+    fn(&mut Command, Option<&[u8]>) -> io::Result<(Output, io::Result<()>)>;
 
 /// Runs `command` with what it prints captured, writing `input` to its stdin
 /// if there is any. Also returns how writing the input went.
@@ -611,7 +670,7 @@ fn make_dir(scope: &Scope, config: &Config, path: &Path) -> Result<()> {
     })
 }
 
-/// Removes the partial file of a failed conversion, warning if that fails.
+/// Removes the partial file of a failed task, warning if that fails.
 fn discard_part(scope: &Scope, config: &Config, part_path: &Path) {
     if config.dry_run {
         return;
@@ -918,22 +977,28 @@ fn is_empty_dir(path: &Path, gone: &HashSet<PathBuf>) -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitStatus, Output};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::{env, fs, io, process};
 
+    use clap::Parser;
     use fanfare::Severity;
     use fanfare::testing::Recorder;
 
     use crate::bitrates::Bitrates;
+    use crate::condition::{Condition, FromCondition, ToCondition};
     use crate::config::{Config, Source};
     use crate::format::Format;
     use crate::tasks::{Exists, PathError, Task, TaskKind, Tasks, TransferKind, Unsupported};
 
-    use super::{report, task_name};
+    use super::{Audiovert, report, task_name, write};
 
     fn config() -> Config {
         Config {
             bitrates: Bitrates::default(),
             conversion: Vec::new(),
             dry_run: false,
+            run_command: |_, _| Err(io::Error::from(io::ErrorKind::NotFound)),
             ffmpeg: PathBuf::from("ffmpeg"),
             force: false,
             forced_bitrates: Default::default(),
@@ -980,12 +1045,11 @@ mod tests {
         let source = file(&mut tasks, "in/c.flac");
 
         tasks.tasks.push(Task {
-            kind: TaskKind::Convert {
-                part_path: PathBuf::from("out/c.mp3.part"),
-                to: Format::Mp3,
-            },
+            kind: TaskKind::Convert { to: Format::Mp3 },
             source,
             to_path: PathBuf::from("out/c.mp3"),
+            part_path: PathBuf::from("out/c.mp3.part"),
+            replaces: false,
             exists: false,
             completed: false,
             pre_remove: Vec::new(),
@@ -999,6 +1063,8 @@ mod tests {
             },
             source: source.clone(),
             to_path: PathBuf::from("out/d.mp3"),
+            part_path: PathBuf::from("out/d.mp3.part"),
+            replaces: false,
             exists: true,
             completed: true,
             pre_remove: Vec::new(),
@@ -1051,5 +1117,228 @@ mod tests {
 
         config.to_dir = None;
         assert_eq!(task_name(&config, path).to_string(), "out/Artist/a.mp3");
+    }
+
+    /// A directory with a source in `in`, and an existing destination in `out`.
+    struct Dir {
+        path: PathBuf,
+    }
+
+    impl Dir {
+        fn new(source: &str, existing: &str) -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!("audiovert-test-{}-{n}", process::id()));
+            fs::create_dir(&path).unwrap();
+
+            let dir = Self { path };
+            fs::create_dir(dir.path("in")).unwrap();
+            fs::create_dir(dir.path("out")).unwrap();
+            fs::write(dir.path(source), "new").unwrap();
+            fs::write(dir.path(existing), "old").unwrap();
+            dir
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            self.path.join(path)
+        }
+
+        fn read(&self, path: &str) -> String {
+            fs::read_to_string(self.path(path)).unwrap()
+        }
+
+        fn list(&self, path: &str) -> Vec<String> {
+            let mut names = fs::read_dir(self.path(path))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            names.sort();
+            names
+        }
+
+        /// A configuration with `--force` which makes mp3 files.
+        fn config(&self) -> Config {
+            Config {
+                conversion: vec![
+                    Condition::FromTo {
+                        from: FromCondition::Exact(Format::Flac),
+                        to: ToCondition::Exact(Format::Mp3),
+                    },
+                    Condition::FromTo {
+                        from: FromCondition::Exact(Format::Mp3),
+                        to: ToCondition::Same,
+                    },
+                ],
+                force: true,
+                meta: false,
+                paths: vec![self.path("in")],
+                to_dir: Some(self.path("out")),
+                ..config()
+            }
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Plans tasks, calls `between`, and runs them. Returns how many of how
+    /// many failed.
+    fn plan_and_write(config: &Config, between: impl FnOnce()) -> (usize, usize) {
+        let recorder = Recorder::new();
+        let mut tasks = Tasks::new();
+
+        recorder
+            .step("scanning")
+            .run(|scope| config.populate(scope, &mut tasks))
+            .unwrap();
+
+        between();
+
+        recorder
+            .step("running")
+            .run(|scope| write(scope, config, &mut tasks))
+            .unwrap()
+    }
+
+    fn write_output(command: &Command, status: ExitStatus) -> io::Result<(Output, io::Result<()>)> {
+        fs::write(command.get_args().last().unwrap(), "converted")?;
+
+        let output = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        };
+
+        Ok((output, Ok(())))
+    }
+
+    fn failure() -> ExitStatus {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+
+        ExitStatus::from_raw(256)
+    }
+
+    #[test]
+    fn forced_conversion_replaces_destination() {
+        let dir = Dir::new("in/x.flac", "out/x.mp3");
+        fs::write(dir.path("out/x.mp3.part"), "stale").unwrap();
+
+        let config = Config {
+            run_command: |command, _| {
+                let part = Path::new(command.get_args().last().unwrap());
+                assert!(!part.exists());
+                write_output(command, ExitStatus::default())
+            },
+            ..dir.config()
+        };
+
+        assert_eq!(plan_and_write(&config, || {}), (0, 1));
+        assert_eq!(dir.read("out/x.mp3"), "converted");
+        assert_eq!(dir.list("out"), ["x.mp3"]);
+    }
+
+    #[test]
+    fn failed_conversion_keeps_destination() {
+        let dir = Dir::new("in/x.flac", "out/x.mp3");
+
+        // ffmpeg is missing.
+        assert_eq!(plan_and_write(&dir.config(), || {}), (1, 1));
+        assert_eq!(dir.read("out/x.mp3"), "old");
+
+        let config = Config {
+            run_command: |command, _| write_output(command, failure()),
+            ..dir.config()
+        };
+
+        assert_eq!(plan_and_write(&config, || {}), (1, 1));
+        assert_eq!(dir.read("out/x.mp3"), "old");
+        assert_eq!(dir.list("out"), ["x.mp3"]);
+    }
+
+    #[test]
+    fn forced_link_replaces_destination() {
+        let dir = Dir::new("in/x.mp3", "out/x.mp3");
+
+        // The second time, the destination is already a link to the source.
+        for _ in 0..2 {
+            assert_eq!(plan_and_write(&dir.config(), || {}), (0, 1));
+            assert_eq!(dir.read("out/x.mp3"), "new");
+            assert_eq!(dir.list("out"), ["x.mp3"]);
+            assert_eq!(dir.list("in"), ["x.mp3"]);
+        }
+    }
+
+    #[test]
+    fn failed_transfer_keeps_destination() {
+        for r#move in [false, true] {
+            let dir = Dir::new("in/x.mp3", "out/x.mp3");
+
+            let config = Config {
+                r#move,
+                ..dir.config()
+            };
+
+            let remove = || fs::remove_file(dir.path("in/x.mp3")).unwrap();
+            assert_eq!(plan_and_write(&config, remove), (1, 1));
+            assert_eq!(dir.read("out/x.mp3"), "old");
+            assert_eq!(dir.list("out"), ["x.mp3"]);
+        }
+    }
+
+    #[test]
+    fn forced_move_replaces_destination() {
+        for linked in [false, true] {
+            let dir = Dir::new("in/x.mp3", "out/x.mp3");
+
+            if linked {
+                fs::remove_file(dir.path("out/x.mp3")).unwrap();
+                fs::hard_link(dir.path("in/x.mp3"), dir.path("out/x.mp3")).unwrap();
+            }
+
+            let config = Config {
+                r#move: true,
+                ..dir.config()
+            };
+
+            assert_eq!(plan_and_write(&config, || {}), (0, 1));
+            assert_eq!(dir.read("out/x.mp3"), "new");
+            assert_eq!(dir.list("out"), ["x.mp3"]);
+            assert!(dir.list("in").is_empty());
+        }
+    }
+
+    #[test]
+    fn dry_run_changes_nothing() {
+        for source in ["in/x.flac", "in/x.mp3"] {
+            let dir = Dir::new(source, "out/x.mp3");
+            fs::write(dir.path("out/x.mp3.part"), "stale").unwrap();
+
+            let config = Config {
+                dry_run: true,
+                ..dir.config()
+            };
+
+            assert_eq!(plan_and_write(&config, || {}), (0, 1));
+            assert_eq!(dir.read("out/x.mp3"), "old");
+            assert_eq!(dir.read("out/x.mp3.part"), "stale");
+        }
+    }
+
+    #[test]
+    fn part_ext_is_checked() {
+        let parse = |ext| Audiovert::try_parse_from(["audiovert", "--part-ext", ext]);
+
+        assert_eq!(parse("tmp").ok().unwrap().part_ext, "tmp");
+
+        for ext in ["", "a/b", "a\\b"] {
+            assert!(parse(ext).is_err(), "{ext:?}");
+        }
     }
 }
