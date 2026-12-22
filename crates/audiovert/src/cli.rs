@@ -14,7 +14,7 @@ use fanfare::{Data, Diagnostic, Exit, List, Scope, Text};
 
 use crate::bitrates::Bitrates;
 use crate::condition::{Condition, FromCondition, ToCondition};
-use crate::config::{Config, Db, Source, is_same_entry, replace};
+use crate::config::{Config, Db, FileOps, Source, is_same_entry, replace};
 use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
 use crate::meta::Meta;
@@ -92,7 +92,8 @@ pub struct Audiovert {
     /// errors.
     #[arg(long)]
     meta_dump_error: bool,
-    /// If set, moves files instead of creating hard links when transferring.
+    /// If set, moves files instead of creating hard links when transferring. Of
+    /// a symlink only the link itself is removed, not the file it points at.
     /// Files from archives are always copied.
     #[arg(long)]
     r#move: bool,
@@ -204,6 +205,7 @@ pub fn entry(scope: &Scope, opts: &Audiovert) -> Result<()> {
         dry_run: opts.dry_run,
         run_command,
         ffmpeg: opts.ffmpeg_bin.clone(),
+        file_ops: FileOps::default(),
         force: opts.force,
         forced_bitrates,
         keep_going: opts.keep_going,
@@ -442,25 +444,43 @@ fn run_task(
         TaskKind::Transfer { kind } => {
             let from = &task.source;
 
-            match kind {
-                TransferKind::Move if config.dry_run => {}
-                TransferKind::Move => db.move_to(from, &task.to_path, part_path)?,
-                TransferKind::Copy | TransferKind::Link => {
-                    write_through_part(scope, config, part_path, &task.to_path, || {
-                        if config.dry_run {
-                            return Ok(());
-                        }
+            let ops = &config.file_ops;
+            let is_move = matches!(kind, TransferKind::Move);
 
-                        if matches!(kind, TransferKind::Link) {
-                            db.link_to(from, part_path)
-                        } else {
-                            db.copy_to(from, part_path)
+            let renamed = is_move
+                && (config.dry_run
+                    || db.rename_to(ops, from, &task.to_path, part_path, config.force)?);
+
+            if renamed {
+                scope.result(format_args!("{kind} from {source}{replacing}"));
+            } else {
+                let done = write_through_part(scope, config, part_path, &task.to_path, || {
+                    if config.dry_run {
+                        return Ok(kind);
+                    }
+
+                    match kind {
+                        TransferKind::Link | TransferKind::Move => db.link_to(ops, from, part_path),
+                        TransferKind::Copy => db.copy_to(ops, from, part_path).map(|()| kind),
+                    }
+                })?;
+
+                let mut removed = "";
+
+                if is_move && let Some(file) = db.as_file(from)? {
+                    match (ops.remove_file)(file) {
+                        Ok(()) => removed = ", which was removed",
+                        Err(e) => {
+                            scope.warning(format_args!(
+                                "Cannot remove {source}, which is now also {}: {e}",
+                                shell::path(&task.to_path)
+                            ));
                         }
-                    })?;
+                    }
                 }
-            }
 
-            scope.result(format_args!("{kind} from {source}{replacing}"));
+                scope.result(format_args!("{done} from {source}{removed}{replacing}"));
+            }
         }
     }
 
@@ -472,22 +492,23 @@ fn run_task(
 
 /// Has `write` make `part_path`, and renames that to `to_path`.
 ///
-/// An existing `to_path` is replaced in one step, so it is left as it was if
-/// anything fails.
-fn write_through_part(
+/// With `--force` an existing `to_path` is replaced in one step, so it is left
+/// as it was if anything fails.
+fn write_through_part<T>(
     scope: &Scope,
     config: &Config,
     part_path: &Path,
     to_path: &Path,
-    write: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let result = write().and_then(|()| {
+    write: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let result = write().and_then(|written| {
         scope.step("renaming").run(|_| {
             if config.dry_run {
-                return Ok(());
+                return Ok(written);
             }
 
-            replace(part_path, to_path)
+            replace(part_path, to_path, config.force)?;
+            Ok(written)
         })
     });
 
@@ -990,7 +1011,7 @@ mod tests {
 
     use crate::bitrates::Bitrates;
     use crate::condition::{Condition, FromCondition, ToCondition};
-    use crate::config::{Config, Source};
+    use crate::config::{Config, FileOps, Source};
     use crate::format::Format;
     use crate::tasks::{Exists, PathError, Task, TaskKind, Tasks, TransferKind, Unsupported};
 
@@ -1003,6 +1024,7 @@ mod tests {
             dry_run: false,
             run_command: |_, _| Err(io::Error::from(io::ErrorKind::NotFound)),
             ffmpeg: PathBuf::from("ffmpeg"),
+            file_ops: FileOps::default(),
             force: false,
             forced_bitrates: Default::default(),
             keep_going: false,
@@ -1314,6 +1336,252 @@ mod tests {
             assert_eq!(dir.read("out/x.mp3"), "new");
             assert_eq!(dir.list("out"), ["x.mp3"]);
             assert!(dir.list("in").is_empty());
+        }
+    }
+
+    /// What happens if the destination is on another filesystem.
+    fn crosses_devices() -> FileOps {
+        FileOps {
+            hard_link: |_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices)),
+            rename: |_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices)),
+            ..FileOps::default()
+        }
+    }
+
+    /// Runs `config`, which has a single task, and returns its result and the
+    /// messages of its warnings.
+    fn run_one(config: &Config) -> (String, Vec<String>) {
+        let recorder = Recorder::new();
+
+        recorder
+            .step("running")
+            .run(|scope| run(scope, config))
+            .unwrap();
+
+        let described = recorder.end();
+        let task = described.task("x.mp3");
+
+        let messages = described
+            .warnings()
+            .iter()
+            .map(|d| d.message().to_owned())
+            .collect();
+
+        (task.result().unwrap().to_owned(), messages)
+    }
+
+    #[test]
+    fn transfers_to_another_filesystem_are_copied() {
+        for r#move in [false, true] {
+            for force in [false, true] {
+                let existing = if force { "out/x.mp3" } else { "out/y.mp3" };
+                let dir = Dir::new("in/x.mp3", existing);
+                let modified = fs::metadata(dir.path("in/x.mp3")).unwrap().modified();
+
+                let config = Config {
+                    file_ops: crosses_devices(),
+                    force,
+                    r#move,
+                    ..dir.config()
+                };
+
+                let (result, messages) = run_one(&config);
+                assert!(result.starts_with("copied from "), "{result}");
+                assert_eq!(result.contains(", which was removed"), r#move, "{result}");
+                assert!(messages.is_empty(), "{messages:?}");
+
+                assert_eq!(dir.read("out/x.mp3"), "new");
+                assert!(!dir.list("out").contains(&String::from("x.mp3.part")));
+                assert_eq!(dir.list("in").is_empty(), r#move);
+
+                let copied = fs::metadata(dir.path("out/x.mp3")).unwrap().modified();
+                assert_eq!(copied.unwrap(), modified.unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn copied_source_which_cannot_be_removed_is_reported() {
+        let dir = Dir::new("in/x.mp3", "out/x.mp3");
+
+        let config = Config {
+            file_ops: FileOps {
+                remove_file: |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+                ..crosses_devices()
+            },
+            r#move: true,
+            ..dir.config()
+        };
+
+        let (result, messages) = run_one(&config);
+        assert!(result.starts_with("copied from "), "{result}");
+        assert!(!result.contains("removed"), "{result}");
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].starts_with("Cannot remove "), "{messages:?}");
+        assert_eq!(dir.read("out/x.mp3"), "new");
+        assert_eq!(dir.read("in/x.mp3"), "new");
+        assert_eq!(dir.list("out"), ["x.mp3"]);
+    }
+
+    fn copy_partly(reader: &mut dyn io::Read, writer: &mut fs::File) -> io::Result<u64> {
+        io::copy(&mut io::Read::take(reader, 1), writer)?;
+        Err(io::Error::from(io::ErrorKind::StorageFull))
+    }
+
+    #[test]
+    fn copy_which_fails_midway_leaves_nothing_behind() {
+        for r#move in [false, true] {
+            for force in [false, true] {
+                let existing = if force { "out/x.mp3" } else { "out/y.mp3" };
+                let dir = Dir::new("in/x.mp3", existing);
+
+                let config = Config {
+                    file_ops: FileOps {
+                        copy: copy_partly,
+                        ..crosses_devices()
+                    },
+                    force,
+                    r#move,
+                    ..dir.config()
+                };
+
+                assert_eq!(plan_and_write(&config, || {}), (1, 1));
+                assert_eq!(dir.read(existing), "old");
+                assert_eq!(dir.list("out").len(), 1);
+                assert_eq!(dir.read("in/x.mp3"), "new");
+            }
+        }
+    }
+
+    #[test]
+    fn archive_copy_which_fails_midway_leaves_nothing_behind() {
+        // A zip archive of `x.mp3`, which contains "new".
+        const ZIP: &[u8] = b"\
+        PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00!\x00ED\xe3k\x03\x00\x00\x00\x03\x00\x00\x00\x05\x00\x00\x00x.mp3new\
+        PK\x01\x02\x14\x03\x14\x00\x00\x00\x00\x00\x00\x00!\x00ED\xe3k\x03\x00\x00\x00\x03\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x80\x01\x00\x00\x00\x00x.mp3\
+        PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x003\x00\x00\x00&\x00\x00\x00\x00\x00\
+        ";
+
+        for (fails, force) in [(true, false), (true, true), (false, false), (false, true)] {
+            let existing = if force { "out/z/x.mp3" } else { "out/z/y.mp3" };
+            let dir = Dir::new("in/z.zip", "out/y.mp3");
+            fs::write(dir.path("in/z.zip"), ZIP).unwrap();
+            fs::create_dir(dir.path("out/z")).unwrap();
+            fs::write(dir.path(existing), "old").unwrap();
+
+            let mut config = Config {
+                force,
+                ..dir.config()
+            };
+
+            if fails {
+                config.file_ops.copy = copy_partly;
+            }
+
+            assert_eq!(plan_and_write(&config, || {}), (usize::from(fails), 1));
+
+            if fails {
+                assert_eq!(dir.read(existing), "old");
+                assert_eq!(dir.list("out/z").len(), 1);
+            } else {
+                assert_eq!(dir.read("out/z/x.mp3"), "new");
+                assert!(!dir.path("out/z/x.mp3.part").exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_source_is_resolved() {
+        use std::os::unix::fs::symlink;
+
+        for crosses in [false, true] {
+            for r#move in [false, true] {
+                let dir = Dir::new("in/y.txt", "out/y.mp3");
+                fs::create_dir(dir.path("store")).unwrap();
+                fs::write(dir.path("store/x.mp3"), "stored").unwrap();
+                symlink("../store/x.mp3", dir.path("in/x.mp3")).unwrap();
+
+                let config = Config {
+                    file_ops: if crosses {
+                        crosses_devices()
+                    } else {
+                        FileOps::default()
+                    },
+                    r#move,
+                    ..dir.config()
+                };
+
+                assert_eq!(plan_and_write(&config, || {}), (0, 1));
+
+                let metadata = fs::symlink_metadata(dir.path("out/x.mp3")).unwrap();
+                assert!(metadata.is_file());
+                assert_eq!(dir.read("out/x.mp3"), "stored");
+                assert_eq!(dir.list("out"), ["x.mp3", "y.mp3"]);
+                assert_eq!(dir.read("store/x.mp3"), "stored");
+                assert_eq!(dir.list("in").len(), if r#move { 1 } else { 2 });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_destination_is_only_replaced_by_force() {
+        use std::os::unix::fs::symlink;
+
+        for source in ["in/x.flac", "in/x.mp3"] {
+            for r#move in [false, true] {
+                for force in [false, true] {
+                    let dir = Dir::new(source, "out/y.mp3");
+                    fs::create_dir(dir.path("trash")).unwrap();
+                    symlink("missing.mp3", dir.path("out/x.mp3")).unwrap();
+
+                    run_all(Config {
+                        force,
+                        r#move,
+                        trash_source: true,
+                        trash: dir.path("trash"),
+                        ..dir.config()
+                    });
+
+                    let is_symlink = fs::symlink_metadata(dir.path("out/x.mp3"))
+                        .unwrap()
+                        .is_symlink();
+
+                    assert_eq!(is_symlink, !force);
+                    assert_eq!(dir.list("out"), ["x.mp3", "y.mp3"]);
+                    // The source is all there is, so it must not be trashed.
+                    assert_eq!(dir.path(source).exists(), !force);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn destination_made_after_planning_is_only_replaced_by_force() {
+        for source in ["in/x.flac", "in/x.mp3"] {
+            for r#move in [false, true] {
+                for force in [false, true] {
+                    let dir = Dir::new(source, "out/y.mp3");
+
+                    let config = Config {
+                        run_command: |command, _| write_output(command, ExitStatus::default()),
+                        force,
+                        r#move,
+                        ..dir.config()
+                    };
+
+                    let make = || fs::write(dir.path("out/x.mp3"), "made").unwrap();
+                    let failed = usize::from(!force);
+                    assert_eq!(plan_and_write(&config, make), (failed, 1));
+                    assert_eq!(dir.read("out/x.mp3") == "made", !force);
+                    assert_eq!(dir.list("out"), ["x.mp3", "y.mp3"]);
+
+                    if !force {
+                        assert_eq!(dir.read(source), "new");
+                    }
+                }
+            }
         }
     }
 

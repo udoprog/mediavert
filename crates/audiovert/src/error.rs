@@ -87,6 +87,8 @@ pub(crate) enum Message {
     MovingFile,
     #[message("copying file")]
     CopyingFile,
+    #[message("{0} exists by now, pass `--force` to replace it")]
+    DestinationExists(PathBuf),
     #[message("Reading {0}")]
     ReadingAudio(PathBuf),
     #[message("Reading {0} in archive")]

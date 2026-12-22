@@ -4,7 +4,7 @@ use core::fmt;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -28,6 +28,7 @@ pub(crate) struct Config {
     pub(crate) dry_run: bool,
     pub(crate) run_command: RunCommand,
     pub(crate) ffmpeg: PathBuf,
+    pub(crate) file_ops: FileOps,
     pub(crate) force: bool,
     pub(crate) forced_bitrates: HashSet<Format>,
     pub(crate) keep_going: bool,
@@ -41,6 +42,25 @@ pub(crate) struct Config {
     pub(crate) to_dir: Option<PathBuf>,
     pub(crate) trash_source: bool,
     pub(crate) trash: PathBuf,
+}
+
+/// How source files are linked, moved, copied and removed.
+pub(crate) struct FileOps {
+    pub(crate) hard_link: fn(&Path, &Path) -> io::Result<()>,
+    pub(crate) rename: fn(&Path, &Path) -> io::Result<()>,
+    pub(crate) copy: fn(&mut dyn io::Read, &mut File) -> io::Result<u64>,
+    pub(crate) remove_file: fn(&Path) -> io::Result<()>,
+}
+
+impl Default for FileOps {
+    fn default() -> Self {
+        Self {
+            hard_link: |from, to| fs::hard_link(from, to),
+            rename: |from, to| fs::rename(from, to),
+            copy: |reader, writer| io::copy(reader, writer),
+            remove_file: |path| fs::remove_file(path),
+        }
+    }
 }
 
 impl Config {
@@ -279,14 +299,16 @@ impl Config {
                             }
                         }
 
-                        let found = to_path.exists();
+                        // A dangling symlink is there too.
+                        let found = fs::symlink_metadata(&to_path).is_ok();
                         let exists = found && !self.force;
                         let replaces = found && self.force;
 
                         if exists {
-                            // A symlink to the source needs it to stay.
+                            // A symlink to the source needs it to stay, and a
+                            // dangling one doesn't have its contents.
                             if let Source::File { file } = source
-                                && to_path.canonicalize().is_ok_and(|p| p == canonical)
+                                && !to_path.canonicalize().is_ok_and(|p| p != canonical)
                             {
                                 tasks.keep_files.insert(file);
                             }
@@ -299,7 +321,7 @@ impl Config {
 
                         let part_path = to_path.with_added_extension(&self.part_ext);
 
-                        if part_path.exists() {
+                        if fs::symlink_metadata(&part_path).is_ok() {
                             pre_remove.push(("partial file", part_path.clone()));
                         }
 
@@ -339,8 +361,38 @@ impl Config {
     }
 }
 
-/// Rename `part_path` to `to`, replacing it in one step if it exists.
-pub(crate) fn replace(part_path: &Path, to: &Path) -> Result<()> {
+/// Fail if `to` exists, unless `force` allows for replacing it.
+fn check_replace(to: &Path, force: bool) -> Result<()> {
+    if !force && fs::symlink_metadata(to).is_ok() {
+        return Err(Error::from(Message::DestinationExists(to.to_owned())));
+    }
+
+    Ok(())
+}
+
+/// Copy a file to another filesystem.
+///
+/// This is synced, since the source might be removed next, and since a network
+/// filesystem might not report a failed write before that.
+fn copy_file(file_ops: &FileOps, from: &Path, to: &Path) -> io::Result<()> {
+    let mut reader = File::open(from)?;
+    let metadata = reader.metadata()?;
+    let mut writer = File::create(to)?;
+    (file_ops.copy)(&mut reader, &mut writer)?;
+
+    // Not every filesystem has these, and the contents are what matters.
+    if let Ok(modified) = metadata.modified() {
+        _ = writer.set_modified(modified);
+    }
+
+    _ = writer.set_permissions(metadata.permissions());
+    writer.sync_all()
+}
+
+/// Rename `part_path` to `to`, which with `force` replaces it in one step if it
+/// exists.
+pub(crate) fn replace(part_path: &Path, to: &Path, force: bool) -> Result<()> {
+    check_replace(to, force)?;
     fs::rename(part_path, to).with_context(|| Message::RenamingFile(part_path.to_owned()))?;
 
     // Renaming does nothing if both paths are links to the same file.
@@ -700,41 +752,89 @@ impl Db {
         }
     }
 
-    /// Hard link the source to `to`, which must not exist.
-    pub(crate) fn link_to(&self, source: &Source, to: &Path) -> Result<()> {
+    /// Hard link the source to `to`, which must not exist, or copy it there if
+    /// that is on another filesystem. Returns which of the two it was.
+    ///
+    /// If the source is a symlink, this is done to the file it points at.
+    pub(crate) fn link_to(
+        &self,
+        file_ops: &FileOps,
+        source: &Source,
+        to: &Path,
+    ) -> Result<TransferKind> {
         let Some(file) = self.as_file(source)? else {
             return Err(Error::from(Message::LinkFromArchive));
         };
 
-        fs::hard_link(file, to).context(Message::CreatingHardLink)?;
-        Ok(())
+        let file = file
+            .canonicalize()
+            .with_context(|| Message::Canonicalizing(file.to_owned()))?;
+
+        match (file_ops.hard_link)(&file, to) {
+            Ok(()) => Ok(TransferKind::Link),
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+                self.copy_to(file_ops, source, to)?;
+                Ok(TransferKind::Copy)
+            }
+            Err(e) => Err(e).context(Message::CreatingHardLink),
+        }
     }
 
     /// Copy the source to `to`.
-    pub(crate) fn copy_to(&self, source: &Source, to: &Path) -> Result<()> {
+    pub(crate) fn copy_to(&self, file_ops: &FileOps, source: &Source, to: &Path) -> Result<()> {
         match source {
             Source::Archive { archive, path } => {
                 let contents = self.archive_contents(*archive, path)?;
-                fs::write(to, contents).context(Message::WritingFile)?;
+                let mut writer = File::create(to).context(Message::WritingFile)?;
+
+                (file_ops.copy)(&mut contents.as_slice(), &mut writer)
+                    .context(Message::WritingFile)?;
             }
             Source::File { file } => {
-                fs::copy(self.file(*file)?, to).context(Message::CopyingFile)?;
+                copy_file(file_ops, self.file(*file)?, to).context(Message::CopyingFile)?;
             }
         }
 
         Ok(())
     }
 
-    /// Move the source to `to`, replacing it if it exists.
-    pub(crate) fn move_to(&self, source: &Source, to: &Path, part_path: &Path) -> Result<()> {
+    /// Move the source to `to` by renaming it, replacing `to` with `force`.
+    ///
+    /// Returns `false` with nothing done if that can't be used, since the source
+    /// is a symlink or `to` is on another filesystem.
+    pub(crate) fn rename_to(
+        &self,
+        file_ops: &FileOps,
+        source: &Source,
+        to: &Path,
+        part_path: &Path,
+        force: bool,
+    ) -> Result<bool> {
         let Some(file) = self.as_file(source)? else {
             return Err(Error::from(Message::MoveFromArchive));
         };
 
-        fs::rename(file, to).context(Message::MovingFile)?;
+        // Making the directory of `to` can reveal that it is the source.
+        if is_same_entry(file, to) {
+            return Ok(true);
+        }
+
+        let metadata = fs::symlink_metadata(file).context(Message::MovingFile)?;
+
+        if metadata.is_symlink() {
+            return Ok(false);
+        }
+
+        check_replace(to, force)?;
+
+        match (file_ops.rename)(file, to) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => return Ok(false),
+            Err(e) => return Err(e).context(Message::MovingFile),
+        }
 
         if fs::symlink_metadata(file).is_err() {
-            return Ok(());
+            return Ok(true);
         }
 
         // Renaming does nothing if both paths are links to the same file. They
@@ -742,13 +842,13 @@ impl Db {
         // removed. Moving it aside first is safe in both cases.
         fs::rename(file, part_path).context(Message::MovingFile)?;
 
-        if let Err(e) = replace(part_path, to) {
+        if let Err(e) = replace(part_path, to, true) {
             fs::rename(part_path, file)
                 .with_context(|| Message::RenamingFile(part_path.to_owned()))?;
             return Err(e);
         }
 
-        Ok(())
+        Ok(true)
     }
 
     /// Get the extension of the source file.

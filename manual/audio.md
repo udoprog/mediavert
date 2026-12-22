@@ -30,7 +30,13 @@ With the default rules:
   `320 kbps`.
 * **Lossy** files (`mp3`, `ogg`, `aac`) are hard-linked into the destination
   directory so they do not duplicate disk space (files read from archives are
-  copied, and `--move` moves regular files instead of linking).
+  copied, and `--move` moves regular files instead of linking). If the
+  destination is on another filesystem, such as a USB stick or a NAS, they are
+  copied instead, and with `--move` the source is removed once the copy is
+  complete.
+* **Symlinks** to lossy files are followed, so the destination gets the file
+  itself. `--move` then removes only the symlink, and leaves the file it points
+  at where it is.
 * **Destination:** `--to <dir>` writes into a separate output directory.
   Without `--to`, conversions happen in place inside the searched folder.
 * **Safety checks:** existing destination files are skipped unless `--force` /
