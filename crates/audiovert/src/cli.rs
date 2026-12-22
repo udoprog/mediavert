@@ -700,6 +700,11 @@ fn ffmpeg_command(
         };
 
         command.args(["-map_metadata", metadata]);
+
+        // The adts muxer writes no tags unless asked to.
+        if to == Format::Aac {
+            command.args(["-write_id3v2", "1"]);
+        }
     }
 
     // A cover would be encoded as a video track.
@@ -1308,6 +1313,10 @@ mod tests {
                         let from_stream = from == Format::Ogg;
                         let metadata = if from_stream { "0:s:a:0" } else { "0" };
                         expected.extend(["-map_metadata", metadata]);
+
+                        if to == Format::Aac {
+                            expected.extend(["-write_id3v2", "1"]);
+                        }
                     }
 
                     expected.extend(match to {
