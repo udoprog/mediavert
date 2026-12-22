@@ -71,6 +71,43 @@ impl Config {
         self.meta || self.meta_dump || self.meta_dump_error || self.meta_internal
     }
 
+    /// The canonical `--to` and trash directories, which hold what earlier runs
+    /// put there. One is searched after all if it, or a directory inside of it,
+    /// is given as a path.
+    fn left_out(&self) -> Vec<(&'static str, PathBuf)> {
+        let canonical_dir = |path: &Path| path.canonicalize().ok().filter(|path| path.is_dir());
+
+        let given = self
+            .paths
+            .iter()
+            .filter_map(|path| canonical_dir(path))
+            .collect::<Vec<_>>();
+
+        let dirs = [
+            ("the output directory", self.to_dir.as_deref()),
+            ("the trash directory", Some(self.trash.as_path())),
+        ];
+
+        let mut left_out = Vec::<(_, PathBuf)>::new();
+
+        for (what, dir) in dirs {
+            let Some(dir) = dir.and_then(canonical_dir) else {
+                continue;
+            };
+
+            if given.iter().any(|path| path.starts_with(&dir))
+                || left_out.iter().any(|(_, outer)| dir.starts_with(outer))
+            {
+                continue;
+            }
+
+            left_out.retain(|(_, inner)| !inner.starts_with(&dir));
+            left_out.push((what, dir));
+        }
+
+        left_out
+    }
+
     /// Populate tasks based on configuration.
     pub(crate) fn populate(&self, scope: &Scope, tasks: &mut Tasks) -> Result<()> {
         let mut to_formats = BTreeSet::new();
@@ -80,6 +117,8 @@ impl Config {
         let mut walked_files = HashSet::new();
         // Normalised destinations planned so far, and the source writing each.
         let mut planned = HashMap::<PathBuf, Source>::new();
+        let left_out = self.left_out();
+        let mut noted = HashSet::new();
 
         for walk_path in &self.paths {
             let dir = if walk_path.is_file() {
@@ -94,7 +133,29 @@ impl Config {
                 walk_path
             };
 
+            let mut pruned = Vec::new();
+
+            if let Ok(root) = walk_path.canonicalize() {
+                for (what, dir) in &left_out {
+                    let Ok(below) = dir.strip_prefix(&root) else {
+                        continue;
+                    };
+
+                    let path = walk_path.join(below);
+
+                    if noted.insert(dir) {
+                        scope.note(format_args!(
+                            "Left out {}, {what}, which is only searched if it is given as a path",
+                            shell::path(&path)
+                        ));
+                    }
+
+                    pruned.push(path);
+                }
+            }
+
             let walk = ignore::WalkBuilder::new(walk_path)
+                .filter_entry(move |entry| !pruned.iter().any(|path| path == entry.path()))
                 .ignore(false)
                 .git_ignore(false)
                 .git_global(false)

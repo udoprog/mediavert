@@ -41,6 +41,12 @@ With the default rules:
   skipped with a warning.
 * **Destination:** `--to <dir>` writes into a separate output directory.
   Without `--to`, conversions happen in place inside the searched folder.
+* **Running it again:** an output directory below a searched folder, as with
+  `--to out .`, is left out of the search, so what is already converted is not
+  picked up as a source. So is the trash folder, even without `--trash-source`,
+  since what is in it was thrown away. A line says which folder was left out.
+  To search one anyway, give it or a folder inside of it as a path. If `--to`
+  is the searched folder itself, nothing is left out.
 * **Safety checks:** existing destination files are skipped unless `--force` /
   `-f` is set. If two inputs would write to the same destination path,
   `mediavert audio` reports a collision error and aborts before starting work

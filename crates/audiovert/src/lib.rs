@@ -47,6 +47,10 @@
 //! directory which can't be read, abort the run unless `--keep-going` is passed to
 //! skip them, and if any task fails the exit status is non-zero.
 //!
+//! If the output or the trash directory is below a searched folder it is left out,
+//! so that running the same command again doesn't pick up what is already there.
+//! Give it, or a folder inside of it, as a path to search it anyway.
+//!
 //! Source files are never deleted. With `--trash-source`, sources are moved to
 //! the trash directory (`--trash`, defaulting to `~/trash`, or `~/Trash` if it
 //! exists) only after every task reading them has succeeded. Existing files in

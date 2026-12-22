@@ -32,7 +32,8 @@ pub struct Audiovert {
     #[arg(short = 'f', long)]
     force: bool,
     /// Directory that source files are moved to by `--trash-source`. Existing
-    /// files in it are never overwritten, a clash gives `name (1).ext`
+    /// files in it are never overwritten, a clash gives `name (1).ext`. It is
+    /// not searched for sources, as with `--to`, even without `--trash-source`
     /// [default: ~/trash, or ~/Trash if that exists].
     #[arg(long)]
     trash: Option<PathBuf>,
@@ -68,7 +69,9 @@ pub struct Audiovert {
     /// directory which cannot be read.
     #[arg(short = 'k', long)]
     keep_going: bool,
-    /// Output base directory for converted files.
+    /// Output base directory for converted files. If it is below a searched path
+    /// it is left out, unless it or a directory inside of it is itself given as
+    /// a path.
     #[arg(short = 'o', long)]
     to: Option<PathBuf>,
     /// If set, uses metadata to determine the output path. Without `--to` the
@@ -2419,5 +2422,122 @@ mod tests {
         assert!(diagnostics.iter().all(|d| d.0 == Severity::Warning));
         assert_eq!(Path::new(&diagnostics[0].1), dir.path("in/dangling.mp3"));
         assert_eq!(Path::new(&diagnostics[1].1), dir.path("in/dir"));
+    }
+
+    /// Runs with ffmpeg replaced, returning the notes.
+    fn run_noted(mut config: Config) -> Vec<String> {
+        config.run_command = |command, _| write_output(command, ExitStatus::default());
+
+        let recorder = Recorder::new();
+        run(&recorder, &config).unwrap();
+        let described = recorder.end();
+        described.notes().into_iter().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn output_below_the_input_is_left_out() {
+        for (to_dir, force) in [("in/out", false), ("in/out", true), ("in/../in/out", false)] {
+            let dir = Dir::new("in/x.flac", "in/y.mp3");
+
+            let config = || Config {
+                force,
+                to_dir: Some(dir.path(to_dir)),
+                ..dir.config()
+            };
+
+            // There is nothing to leave out yet.
+            assert!(run_noted(config()).is_empty());
+
+            for _ in 0..2 {
+                // Overlapping paths don't repeat it.
+                let notes = run_noted(Config {
+                    paths: vec![dir.path("in"), dir.path("in/../in")],
+                    ..config()
+                });
+
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(notes[0].contains("the output directory"), "{notes:?}");
+                assert_eq!(dir.list("in"), ["out", "x.flac", "y.mp3"]);
+                assert_eq!(dir.list("in/out"), ["x.mp3", "y.mp3"]);
+            }
+        }
+    }
+
+    #[test]
+    fn trash_below_the_input_is_left_out() {
+        let dir = Dir::new("in/x.flac", "out/y.mp3");
+        fs::create_dir_all(dir.path("in/a/trash")).unwrap();
+        fs::write(dir.path("in/a/trash/old.flac"), "old").unwrap();
+
+        for trash_source in [false, true, true] {
+            let notes = run_noted(Config {
+                trash: dir.path("in/a/trash"),
+                trash_source,
+                ..dir.config()
+            });
+
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].contains("the trash directory"), "{notes:?}");
+        }
+
+        assert_eq!(dir.list("out"), ["x.mp3", "y.mp3"]);
+        assert_eq!(dir.list("in/a/trash"), ["old.flac", "x.flac"]);
+    }
+
+    #[test]
+    fn output_given_as_a_path_is_searched() {
+        for given in ["in/out", "in/out/b"] {
+            let dir = Dir::new("in/x.mp3", "in/y.mp3");
+            fs::create_dir_all(dir.path("in/out/b")).unwrap();
+            fs::write(dir.path("in/out/b/z.mp3"), "z").unwrap();
+
+            let notes = run_noted(Config {
+                paths: vec![dir.path("in"), dir.path(given)],
+                to_dir: Some(dir.path("in/out")),
+                ..dir.config()
+            });
+
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(dir.list("in/out"), ["b", "out", "x.mp3", "y.mp3"]);
+            assert_eq!(dir.read("in/out/out/b/z.mp3"), "z");
+        }
+    }
+
+    #[test]
+    fn run_in_place_finds_its_files() {
+        let dir = Dir::new("in/x.flac", "in/y.mp3");
+
+        for to_dir in [None, Some(dir.path("in")), Some(dir.path("in/../in"))] {
+            let notes = run_noted(Config {
+                to_dir,
+                ..dir.config()
+            });
+
+            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(dir.list("in"), ["x.flac", "x.mp3", "y.mp3"]);
+            fs::remove_file(dir.path("in/x.mp3")).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_left_out_unread_and_through_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = Dir::new("in/x.mp3", "out/x.mp3");
+        let locked = dir.path("in/sorted/locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        symlink(dir.path("in/sorted"), dir.path("link")).unwrap();
+
+        let (error, diagnostics) = run_diagnosed(&Config {
+            to_dir: Some(dir.path("link")),
+            ..dir.config()
+        });
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(error, None);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        assert_eq!(dir.list("in/sorted"), ["locked", "x.mp3"]);
     }
 }
