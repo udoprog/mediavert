@@ -1,3 +1,4 @@
+use core::cmp::Ordering;
 use core::fmt::{self, Write as _};
 use core::mem;
 use core::str::FromStr;
@@ -706,7 +707,14 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
     }
 
     scope.clear_activity();
-    files.sort();
+    files.sort_by(|(a_from, a, _), (b_from, b, _)| {
+        a_from.cmp(b_from).then_with(|| {
+            natural_cmp(
+                a.as_os_str().as_encoded_bytes(),
+                b.as_os_str().as_encoded_bytes(),
+            )
+        })
+    });
 
     let mut books = BTreeMap::<BookLocation, _>::new();
 
@@ -768,6 +776,44 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
         plural(books.len(), "book")
     ));
     Ok(books)
+}
+
+/// Compares names so that `page2` sorts before `page10`: runs of digits by
+/// their value and everything else byte by byte. Names which only differ in
+/// leading zeros are ordered by their bytes, so only equal names are equal.
+fn natural_cmp(a: &[u8], b: &[u8]) -> Ordering {
+    let (mut x, mut y) = (a, b);
+
+    loop {
+        let (Some((&c, x_rest)), Some((&d, y_rest))) = (x.split_first(), y.split_first()) else {
+            return x.len().cmp(&y.len()).then_with(|| a.cmp(b));
+        };
+
+        let ord = if c.is_ascii_digit() && d.is_ascii_digit() {
+            let (m, x_rest) = split_number(x);
+            let (n, y_rest) = split_number(y);
+            (x, y) = (x_rest, y_rest);
+            // Without leading zeros, a longer number is a larger one.
+            m.len().cmp(&n.len()).then_with(|| m.cmp(n))
+        } else {
+            (x, y) = (x_rest, y_rest);
+            c.cmp(&d)
+        };
+
+        if ord.is_ne() {
+            return ord;
+        }
+    }
+}
+
+/// Splits off the digits `input` starts with, dropping their leading zeros.
+fn split_number(mut input: &[u8]) -> (&[u8], &[u8]) {
+    while let Some(rest) = input.strip_prefix(b"0") {
+        input = rest;
+    }
+
+    let end = input.iter().take_while(|c| c.is_ascii_digit()).count();
+    input.split_at_checked(end).unwrap_or((input, &[]))
 }
 
 /// Builds the book of the pages in `dir`, found through the input `from_path`.
@@ -842,7 +888,7 @@ fn archive_books(
     archive: Archive,
     mut pages: Vec<Page>,
 ) -> BTreeMap<BookLocation, Book> {
-    pages.sort_by(|a, b| a.path.cmp(&b.path));
+    pages.sort_by(|a, b| natural_cmp(a.path.as_str().as_bytes(), b.path.as_str().as_bytes()));
 
     let mut pages_by_dir = BTreeMap::<_, Vec<_>>::new();
 
@@ -1565,7 +1611,8 @@ mod tests {
 
     use super::{
         Book, BookLocation, BookSource, BookSourceType, Bookvert, Page, PageMetadata, Pat, Picker,
-        State, Volume, archive_books, check_picks, directory_book, group_books, write_volumes,
+        State, Volume, archive_books, check_picks, directory_book, group_books, natural_cmp,
+        write_volumes,
     };
 
     fn book(dir: &str, name: &str, pages: usize) -> Book {
@@ -1872,6 +1919,47 @@ mod tests {
         let notes = diagnostics[0].notes();
         assert!(notes[0].starts_with("0: \"Chapter 1\" ("), "{notes:?}");
         assert!(notes[1].starts_with("1: \"Chapter 1 fix\" ("), "{notes:?}");
+    }
+
+    #[test]
+    fn natural_order() {
+        let ordered: &[&[&str]] = &[
+            // Unpadded.
+            &["1.jpg", "2.jpg", "9.jpg", "10.jpg", "11.jpg", "100.jpg"],
+            // Padded.
+            &["001.jpg", "002.jpg", "010.jpg", "100.jpg"],
+            // Mixed, where equal numbers are ordered by their bytes.
+            &["0", "00", "01.jpg", "1.jpg", "002.jpg", "3.jpg", "010.jpg"],
+            // Numbers are compared before what follows them.
+            &["1a", "01b", "1b"],
+            &["page", "page2", "page10", "page10a", "pages"],
+            &["ch2/p10", "ch10/p2"],
+            // Longer than any integer type.
+            &[
+                "p99999999999999999999999999999999999999998",
+                "p99999999999999999999999999999999999999999",
+                "p000100000000000000000000000000000000000000000",
+            ],
+        ];
+
+        for names in ordered {
+            for (i, a) in names.iter().enumerate() {
+                for (j, b) in names.iter().enumerate() {
+                    let actual = natural_cmp(a.as_bytes(), b.as_bytes());
+                    assert_eq!(actual, i.cmp(&j), "{a} <=> {b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn archive_pages_are_in_natural_order() {
+        let books = archived("n/Chapter 1.zip", &["10.jpg", "2.jpg", "1.jpg"]);
+        let pages = books
+            .values()
+            .flat_map(|b| b.pages.iter().map(|p| p.path.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(pages, ["1.jpg", "2.jpg", "10.jpg"]);
     }
 
     #[test]

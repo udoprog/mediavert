@@ -33,8 +33,9 @@
 //!
 //! ## Usage
 //!
-//! Point `bookvert` at folders or archives containing lexically sorted image
-//! files:
+//! Point `bookvert` at folders or archives containing image files. Pages are
+//! ordered by filename, with numbers compared by value so that `2.jpg` comes
+//! before `10.jpg`:
 //!
 //! * `That time I sorted books/Chapter 1/`
 //! * `That time I sorted books/Chapter 1 fix/`

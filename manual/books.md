@@ -65,10 +65,11 @@ confirm your selections, `mediavert books` writes:
 * `That time I sorted books 001.cbz`
 * `That time I sorted books 002.cbz`
 
-Inside each `.cbz`, pages are sorted lexically by filename and stored
-uncompressed (`p0.jpg`, `p1.jpg`, ... zero-padded to fit the page count)
-alongside `ComicInfo.xml`. Use `--volume-digits <n>` to control volume
-zero-padding (default `3`, or `0` to match the widest volume number).
+Inside each `.cbz`, pages are sorted by filename, with numbers compared by
+value so that `2.jpg` comes before `10.jpg`, and stored uncompressed (`p0.jpg`,
+`p1.jpg`, ... zero-padded to fit the page count) alongside `ComicInfo.xml`. Use
+`--volume-digits <n>` to control volume zero-padding (default `3`, or `0` to
+match the widest volume number).
 
 ## Scripted selection with `--pick`
 
