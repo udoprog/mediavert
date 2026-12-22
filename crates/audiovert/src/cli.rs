@@ -72,7 +72,7 @@ pub struct Audiovert {
     /// If set, uses metadata to determine the output path. Without `--to` the
     /// path is built inside of the searched directory. A file missing any of
     /// the year, album, artist, title or track number tags is reported as an
-    /// error and skipped, or runs anyway with `--keep-going`.
+    /// error, which aborts the run, or is skipped with `--keep-going`.
     ///
     /// The output path will be:
     ///

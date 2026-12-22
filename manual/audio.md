@@ -84,10 +84,12 @@ mediavert audio --meta -D -k examples/unsorted --to examples/sorted
 ```
 
 A track missing any required tag (year, album, artist, title, or track number)
-is reported as an error and skipped. Use `--meta-dump` to print tags for
-processed files, or `--meta-dump-error` to print tags only for files with
-metadata errors. By default `ffmpeg` copies tags with `-map_metadata 0`; pass
-`--meta-internal` to write tags with the built-in `lofty` tagger instead.
+is reported as an error, which aborts the run before anything is written. Pass
+`--keep-going` / `-k` to skip such tracks and go on with the rest. Use
+`--meta-dump` to print tags for processed files, or `--meta-dump-error` to print
+tags only for files with metadata errors. By default `ffmpeg` copies tags with
+`-map_metadata 0`; pass `--meta-internal` to write tags with the built-in
+`lofty` tagger instead.
 
 ## Custom conversion rules and bitrates
 

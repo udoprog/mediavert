@@ -43,8 +43,9 @@ pub struct Bookvert {
     /// Output directory to write to.
     #[arg(long, default_value = ".")]
     out: PathBuf,
-    /// Rename output files to this name. This is necessary if we are converting
-    /// a series. Otherwise the directory name will be used.
+    /// Name of the series, which the output files are named after. If only one
+    /// name is found among the books it is used, otherwise this has to be
+    /// given or picked interactively.
     #[arg(long)]
     name: Option<String>,
     /// When there are more than one book, specify a predicate for how to pick.
@@ -124,7 +125,7 @@ pub struct Bookvert {
     /// The number of digits in the volume number to use. If set to 0, the width fits the largest volume number.
     #[arg(long, default_value_t = 3)]
     volume_digits: usize,
-    /// Directories to convert.
+    /// Directories and archives to convert.
     path: Vec<PathBuf>,
 }
 
@@ -1370,7 +1371,7 @@ fn volume_number(input: &str) -> (Option<u32>, Vec<u32>) {
     (keyword.or(numbers.last().copied()), numbers)
 }
 
-/// Generates ComicInfo.xml content if any metadata options are provided.
+/// Generates the ComicInfo.xml content of a volume.
 fn config_info(
     opts: &Bookvert,
     name: &str,

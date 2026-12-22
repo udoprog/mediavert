@@ -73,8 +73,8 @@
 //!
 //! The disc subfolder is added only when the tags indicate more than one disc.
 //! A track missing any required tag (year, album, artist, title, or track
-//! number) is reported as an error and skipped (continuing with
-//! `--keep-going`). Without `--to`, tag-based folders are created inside the
+//! number) is reported as an error, which aborts the run, or is skipped with
+//! `--keep-going`. Without `--to`, tag-based folders are created inside the
 //! searched directory.
 //!
 //! <br>

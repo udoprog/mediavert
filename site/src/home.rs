@@ -46,34 +46,36 @@ struct Demo {
     chapter: (&'static str, &'static str),
 }
 
-/// Sessions taken from the manual's chapters, which explain them.
+/// Shortened sessions, which the manual's chapters explain.
 const DEMOS: &[Demo] = &[
     Demo {
         title: "Sort music from folders and archives by tags",
         about: "Preview how mediavert audio reads directories and zip, rar, or 7z archives, checks for collisions, and lays out tracks from embedded tags.",
         transcript: "> mediavert audio --meta --dry-run -k \\
     examples/unsorted --to examples/sorted
-Task #1/#36: copying
-  zip: examples/unsorted/Ghosts 1.zip
-    /01 - Ghosts I.mp3
-  to: examples/sorted/Nine Inch Nails/Ghosts I–IV (2008)/...",
+✗ mediavert scanning · 36 tasks · 9 errors
+✓ .../12 Vinyl 01/... - 01 - 1 Ghosts I.mp3 writing (dry run) 1/36
+  · copied from examples/unsorted/Ghosts 1.zip:/01 - Ghosts I.mp3
+...
+✓ mediavert writing (dry run) · 36 ok",
         chapter: ("audio", "Converting audio"),
     },
     Demo {
         title: "Package comics and manga into .cbz books",
         about: "Group folders and archives by volume number, pick between duplicates with --pick or the terminal picker, and embed ComicInfo.xml metadata.",
         transcript: "> mediavert books -n -p most-pages \\
-    --name \"My Series\" --manga YesAndRightToLeft \\
-    --out out/ raw/
-[from] 001: raw/Chapter 1
-  [file] out/My Series 001.cbz (24 pages, 18432910 bytes)
-[from] 002: raw/Chapter 2
-  [file] out/My Series 002.cbz (22 pages, 16910420 bytes)",
+    --name \"That time I sorted books\" \\
+    --manga YesAndRightToLeft --out out \\
+    \"examples/That time I sorted books\"
+✓ mediavert picking · 2 volumes
+out/That time I sorted books 001.cbz
+out/That time I sorted books 002.cbz
+✓ mediavert writing · 2 ok",
         chapter: ("books", "Converting books"),
     },
     Demo {
         title: "Custom audio conversion rules",
-        about: "Convert lossless files to 256 kbps Ogg Vorbis, hard-link existing lossy tracks, and move converted sources to the trash folder once they finish.",
+        about: "Convert lossless files to 256 kbps Ogg Vorbis, hard-link existing lossy tracks, and move each source to the trash folder once every task reading it has succeeded.",
         transcript: "> mediavert audio \\
     -c lossless=ogg -c lossy=same \\
     --bitrates ogg=256 \\
