@@ -157,9 +157,9 @@ pub fn Home() -> Html {
             <section class={class::SECTION}>
                 <Stack gap={Gap::Loose}>
                     <SectionHead title={html! { "See it work" }} />
-                    <div class={class::DEMOS}>
+                    <CardGrid size={GridSize::Wide}>
                         { for DEMOS.iter().map(|demo| html! {
-                            <Card gap={Gap::Tight} inset={Inset::Compact}>
+                            <Card tag="li" gap={Gap::Tight} inset={Inset::Compact}>
                                 <strong>{ demo.title }</strong>
                                 <p class={class::MUTED}>{ demo.about }</p>
                                 <CodeSnippet code={demo.transcript} class={class::TERMINAL} />
@@ -168,7 +168,7 @@ pub fn Home() -> Html {
                                 </a>
                             </Card>
                         }) }
-                    </div>
+                    </CardGrid>
                 </Stack>
             </section>
 

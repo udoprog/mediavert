@@ -15,9 +15,6 @@ pub const BRAND: &str = "site-brand";
 /// `.site-command`
 pub const COMMAND: &str = "site-command";
 
-/// `.site-demos`
-pub const DEMOS: &str = "site-demos";
-
 /// `.site-footer`
 pub const FOOTER: &str = "site-footer";
 

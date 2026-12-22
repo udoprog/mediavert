@@ -136,13 +136,6 @@ a {
     scroll-margin-top: var(--site-anchor-room);
 }
 
-// The demos side by side, one column on a phone.
-.site-demos {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
-    gap: var(--space-4);
-}
-
 // A shell session or command: light text on a dark ground in either theme.
 .site-terminal {
     margin: 0;
