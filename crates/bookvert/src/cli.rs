@@ -4,6 +4,7 @@ use core::str::FromStr;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
@@ -56,12 +57,17 @@ pub struct Bookvert {
     /// The from is a book number, a range or a /regex/. A range is n..m
     /// (exclusive), n..=m (inclusive), n.. (open-ended), ..m, ..=m or ..
     /// (all), and must be followed by =to. With a /regex/, to picks among
-    /// the books whose title matches it.
+    /// the books whose name matches it.
     ///
     /// The to target can be first, last, most-pages, largest, smallest, a
     /// zero-based index, or a regular expression picking the first book
-    /// whose title matches. Write a regular expression as /regex/ if it
+    /// whose name matches. Write a regular expression as /regex/ if it
     /// contains ',' or '='.
+    ///
+    /// The name of a book is its folder relative to the given path, or the
+    /// folder's own name if it was given directly. In an archive it is the
+    /// archive's name without its extension, followed by /folder for pages
+    /// in a folder inside of it.
     ///
     /// Examples:
     /// - -p most-pages picks the match with the most pages for all books.
@@ -69,8 +75,8 @@ pub struct Bookvert {
     /// - -p 3=1 picks the second match for book number 3.
     /// - -p 1..=5=most-pages picks the match with the most pages for books 1
     ///   through 5.
-    /// - -p fix or -p /fix/ picks the first book whose title contains fix.
-    /// - -p /fix/=last picks the last book whose title contains fix.
+    /// - -p fix or -p /fix/ picks the first book whose name contains fix.
+    /// - -p /fix/=last picks the last book whose name contains fix.
     #[arg(long, short = 'p', verbatim_doc_comment)]
     pick: Vec<String>,
     /// Overwrite existing files.
@@ -88,14 +94,18 @@ pub struct Bookvert {
     ///
     /// A pattern might match a single book number, a range of book numbers
     /// (1..10, ..=10, ..), a regular expression (/pattern/), or full to match
-    /// all books, anything else is assumed to be a pattern.
+    /// all books, anything else is assumed to be a regular expression.
+    ///
+    /// Regular expressions match the name of a book, see --pick.
     #[arg(long, short = 'i')]
     include: Vec<Pat>,
     /// Exclude found books matching the given pattern.
     ///
     /// A pattern might match a single book number, a range of book numbers
     /// (1..10, ..=10, ..), a regular expression (/pattern/), or full to match
-    /// all books, anything else is assumed to be a pattern.
+    /// all books, anything else is assumed to be a regular expression.
+    ///
+    /// Regular expressions match the name of a book, see --pick.
     #[arg(long, short = 'e')]
     exclude: Vec<Pat>,
     /// Series for ComicInfo.xml metadata.
@@ -196,7 +206,7 @@ impl To {
             To::Regex(ref re) => books
                 .iter()
                 .enumerate()
-                .find(|(_, book)| re.is_match(&book.name))
+                .find(|(_, book)| re.is_match(&book.label))
                 .map(|(i, _)| i),
             _ => None,
         }
@@ -261,20 +271,26 @@ enum Pat {
 
 impl Pat {
     /// Parses a book number or a range of book numbers, returning `None` if
-    /// the input is neither.
+    /// the input is neither. Something with `..` in it is only a range if it
+    /// has a number on either side, or is `..` alone.
     fn parse_range(s: &str) -> Result<Option<Pat>> {
         let s = s.trim();
 
         if let Some((from, to)) = s.split_once("..=") {
             let from = from.trim();
+            let to = to.trim();
+
+            if !is_number(from) && !is_number(to) {
+                return Ok(None);
+            }
 
             if from.is_empty() {
-                let to = parse_number(to.trim())?;
+                let to = parse_number(to)?;
                 return Ok(Some(Pat::RangeToInclusive(to)));
             }
 
             let from = parse_number(from)?;
-            let to = parse_number(to.trim())?;
+            let to = parse_number(to)?;
             return Ok(Some(Pat::RangeInclusive(from, to)));
         };
 
@@ -282,11 +298,15 @@ impl Pat {
             let from = from.trim();
             let to = to.trim();
 
-            if from.is_empty() {
-                if to.is_empty() {
-                    return Ok(Some(Pat::Full));
-                }
+            if from.is_empty() && to.is_empty() {
+                return Ok(Some(Pat::Full));
+            }
 
+            if !is_number(from) && !is_number(to) {
+                return Ok(None);
+            }
+
+            if from.is_empty() {
                 let to = parse_number(to)?;
                 return Ok(Some(Pat::RangeTo(to)));
             }
@@ -308,10 +328,10 @@ impl Pat {
     }
 
     /// Returns true if the book number matches the predicate.
-    fn matches(&self, name: &str, number: u32) -> bool {
+    fn matches(&self, label: &str, number: u32) -> bool {
         match *self {
             Pat::Full => true,
-            Pat::Regex(ref re) => re.is_match(name),
+            Pat::Regex(ref re) => re.is_match(label),
             Pat::Single(n) => n == number,
             Pat::RangeInclusive(start, end) => (start..=end).contains(&number),
             Pat::Range(start, end) => (start..end).contains(&number),
@@ -363,11 +383,11 @@ impl Match {
                 .books
                 .iter()
                 .enumerate()
-                .filter(|(_, book)| re.is_match(&book.name))
+                .filter(|(_, book)| re.is_match(&book.label))
                 .map(|(i, book)| (i, book.clone()))
                 .unzip();
 
-            return self.to.pick(&books).map(|i| indexes[i]);
+            return indexes.get(self.to.pick(&books)?).copied();
         }
 
         if self.from.matches("", volume.number) {
@@ -479,6 +499,12 @@ impl Picker {
 
         None
     }
+}
+
+/// Tests if `s` is written as a number, even one which is out of range.
+fn is_number(s: &str) -> bool {
+    let digits = s.strip_prefix('+').unwrap_or(s);
+    !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
 }
 
 fn parse_number(s: &str) -> Result<u32> {
@@ -689,10 +715,6 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
             continue;
         };
 
-        let Some(dir_name) = dir.file_name().and_then(OsStr::to_str) else {
-            continue;
-        };
-
         let Some(path) = from
             .file_name()
             .and_then(OsStr::to_str)
@@ -701,32 +723,20 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
             continue;
         };
 
-        let Ok(suffix) = dir.strip_prefix(from_path) else {
-            continue;
-        };
-
-        let Ok(suffix) = RelativePathBuf::from_path(suffix) else {
-            continue;
-        };
-
         let location = BookLocation::Directory {
             dir: dir.to_owned(),
         };
 
-        let book = books.entry(location).or_insert_with(|| {
-            let (number, numbers) = volume_number(dir_name);
+        let book = match books.entry(location) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let Some(book) = directory_book(from_path, dir) else {
+                    continue;
+                };
 
-            Book {
-                source: BookSource {
-                    path: dir.to_owned(),
-                    kind: BookSourceType::Directory,
-                },
-                name: suffix.to_string(),
-                pages: Vec::new(),
-                number,
-                numbers,
+                e.insert(book)
             }
-        });
+        };
 
         let metadata = match fs::metadata(from) {
             Ok(m) => PageMetadata { size: m.len() },
@@ -760,6 +770,31 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
     Ok(books)
 }
 
+/// Builds the book of the pages in `dir`, found through the input `from_path`.
+fn directory_book(from_path: &Path, dir: &Path) -> Option<Book> {
+    let dir_name = dir.file_name()?.to_str()?;
+    let name = RelativePathBuf::from_path(dir.strip_prefix(from_path).ok()?).ok()?;
+    let (number, numbers) = volume_number(dir_name);
+
+    let label = if name.as_str().is_empty() {
+        dir_name
+    } else {
+        name.as_str()
+    };
+
+    Some(Book {
+        source: BookSource {
+            path: dir.to_owned(),
+            kind: BookSourceType::Directory,
+        },
+        label: label.to_owned(),
+        name: name.to_string(),
+        pages: Vec::new(),
+        number,
+        numbers,
+    })
+}
+
 /// Adds the books inside of an archive to `books`.
 fn read_archive(
     scope: &Scope,
@@ -774,7 +809,11 @@ fn read_archive(
         archive_path,
         &mut |path, m| {
             if let Some(ext) = path.extension().and_then(as_ext) {
-                pages.push((path.to_owned(), m, ext));
+                pages.push(Page {
+                    path: path.to_owned(),
+                    metadata: PageMetadata { size: m.size },
+                    ext,
+                });
             }
 
             Ok(())
@@ -789,49 +828,67 @@ fn read_archive(
 
     result?;
 
-    pages.sort_by(|(a, ..), (b, ..)| a.cmp(b));
+    let found = archive_books(archive_path, archive, pages);
+    let count = found.len();
+    books.extend(found);
 
-    let mut books_by_dir = BTreeMap::new();
+    scope.result(format_args!("{count} {}", plural(count, "book")));
+    Ok(())
+}
 
-    for (path, m, ext) in pages {
-        let Some(dir) = path.parent() else {
+/// Builds the books of the `pages` in an archive, one for each directory.
+fn archive_books(
+    archive_path: &Path,
+    archive: Archive,
+    mut pages: Vec<Page>,
+) -> BTreeMap<BookLocation, Book> {
+    pages.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut pages_by_dir = BTreeMap::<_, Vec<_>>::new();
+
+    for page in pages {
+        let Some(dir) = page.path.parent() else {
             continue;
         };
 
-        let book = books_by_dir.entry(dir.to_owned()).or_insert_with(|| Book {
-            source: BookSource {
-                path: archive_path.to_owned(),
-                kind: BookSourceType::Archive(archive),
-            },
-            name: dir.to_string(),
-            pages: Vec::new(),
-            number: None,
-            numbers: Vec::new(),
-        });
-
-        book.pages.push(Page {
-            path,
-            metadata: PageMetadata { size: m.size },
-            ext,
-        });
+        pages_by_dir.entry(dir.to_owned()).or_default().push(page);
     }
 
-    let archive_name = archive_path.file_stem().and_then(OsStr::to_str);
-    let count = books_by_dir.len();
-    let single = count <= 1;
+    let archive_name = archive_path.file_stem().unwrap_or(archive_path.as_os_str());
+    let archive_label = archive_name.to_string_lossy();
+    let single = pages_by_dir.len() <= 1;
+    let mut books = BTreeMap::new();
 
-    for (dir, mut book) in books_by_dir {
+    for (dir, pages) in pages_by_dir {
+        let is_root = dir.as_str().is_empty();
+
         // The only book, or the pages at the archive root, are numbered by
         // the archive name; other directories by their own name.
-        let name = if single || dir.as_str().is_empty() {
-            archive_name
+        let numbered_by = if single || is_root {
+            archive_name.to_str()
         } else {
             dir.file_name()
         };
 
-        if let Some(name) = name {
-            (book.number, book.numbers) = volume_number(name);
-        }
+        let (number, numbers) = numbered_by.map(volume_number).unwrap_or_default();
+
+        let label = if is_root {
+            archive_label.to_string()
+        } else {
+            format!("{archive_label}/{dir}")
+        };
+
+        let book = Book {
+            source: BookSource {
+                path: archive_path.to_owned(),
+                kind: BookSourceType::Archive(archive),
+            },
+            label,
+            name: dir.to_string(),
+            pages,
+            number,
+            numbers,
+        };
 
         let location = BookLocation::Archive {
             path: archive_path.to_owned(),
@@ -842,8 +899,7 @@ fn read_archive(
         books.insert(location, book);
     }
 
-    scope.result(format_args!("{count} {}", plural(count, "book")));
-    Ok(())
+    books
 }
 
 /// Groups books into volumes by their number, keeping those `opts` includes,
@@ -896,7 +952,7 @@ fn group_books(
             books.retain(|book| {
                 opts.include
                     .iter()
-                    .any(|pat| pat.matches(&book.name, number))
+                    .any(|pat| pat.matches(&book.label, number))
             });
         }
     }
@@ -907,7 +963,7 @@ fn group_books(
                 !opts
                     .exclude
                     .iter()
-                    .any(|pat| pat.matches(&book.name, number))
+                    .any(|pat| pat.matches(&book.label, number))
             });
         }
     }
@@ -989,7 +1045,7 @@ fn check_picks(scope: &Scope, state: &State) -> bool {
         for (idx, book) in volume.books.iter().enumerate() {
             diagnostic = diagnostic.note(format_args!(
                 "{idx}: {} ({} {}, {}) from {}",
-                escape(&book.name),
+                escape(&book.label),
                 book.pages.len(),
                 plural(book.pages.len(), "page"),
                 fanfare::bytes(book.bytes()),
@@ -1498,17 +1554,18 @@ fn xml_escape(input: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::rc::Rc;
 
+    use archive::Archive;
     use clap::Parser;
     use fanfare::Severity;
     use fanfare::testing::{Outcome, Recorder};
     use relative_path::RelativePathBuf;
 
     use super::{
-        Book, BookLocation, BookSource, BookSourceType, Bookvert, Page, PageMetadata, Picker,
-        State, Volume, check_picks, group_books, write_volumes,
+        Book, BookLocation, BookSource, BookSourceType, Bookvert, Page, PageMetadata, Pat, Picker,
+        State, Volume, archive_books, check_picks, directory_book, group_books, write_volumes,
     };
 
     fn book(dir: &str, name: &str, pages: usize) -> Book {
@@ -1519,6 +1576,7 @@ mod tests {
                 path: PathBuf::from(dir).join(name),
                 kind: BookSourceType::Directory,
             },
+            label: name.to_owned(),
             name: name.to_owned(),
             pages: (0..pages)
                 .map(|n| Page {
@@ -1644,5 +1702,193 @@ mod tests {
             Some("Refusing to write \"../escape 001\" outside of out")
         );
         assert!(described.results().is_empty());
+    }
+
+    /// The books of an archive with a page at each of `paths`.
+    fn archived(path: &str, paths: &[&str]) -> BTreeMap<BookLocation, Book> {
+        let pages = paths
+            .iter()
+            .map(|path| Page {
+                path: RelativePathBuf::from(*path),
+                metadata: PageMetadata { size: 100 },
+                ext: "jpg",
+            })
+            .collect();
+
+        archive_books(Path::new(path), Archive::Zip, pages)
+    }
+
+    /// Folders which are given directly.
+    fn given(dirs: &[&str]) -> BTreeMap<BookLocation, Book> {
+        dirs.iter()
+            .map(|dir| {
+                let dir = PathBuf::from(dir);
+                let book = directory_book(&dir, &dir).unwrap();
+                (BookLocation::Directory { dir }, book)
+            })
+            .collect()
+    }
+
+    fn grouped(args: &[&str], books: BTreeMap<BookLocation, Book>) -> State {
+        let opts = opts(args);
+        let mut picker = Picker::default();
+
+        for pick in &opts.pick {
+            picker.parse(pick).unwrap();
+        }
+
+        let recorder = Recorder::new();
+        let state = group_books(&recorder, &opts, &picker, books);
+        recorder.end();
+        state
+    }
+
+    fn labels(state: &State) -> Vec<&str> {
+        state
+            .volumes
+            .iter()
+            .flat_map(|v| v.books.iter().map(|b| b.label.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn directory_labels() {
+        let label = |from: &str, dir: &str| {
+            let book = directory_book(Path::new(from), Path::new(dir)).unwrap();
+            (book.label, book.name, book.number)
+        };
+
+        assert_eq!(
+            label("n/Chapter 1 fix", "n/Chapter 1 fix"),
+            ("Chapter 1 fix".to_owned(), String::new(), Some(1))
+        );
+        assert_eq!(
+            label("n", "n/Chapter 1"),
+            ("Chapter 1".to_owned(), "Chapter 1".to_owned(), Some(1))
+        );
+        assert_eq!(
+            label("n", "n/raw/Chapter 1"),
+            (
+                "raw/Chapter 1".to_owned(),
+                "raw/Chapter 1".to_owned(),
+                Some(1)
+            )
+        );
+    }
+
+    #[test]
+    fn archive_labels() {
+        let describe = |paths: &[&str]| {
+            archived("n/Chapter 1 fix.zip", paths)
+                .into_values()
+                .map(|b| (b.label, b.name, b.number))
+                .collect::<Vec<_>>()
+        };
+
+        let root = ("Chapter 1 fix".to_owned(), String::new(), Some(1));
+
+        assert_eq!(describe(&["1.jpg", "2.jpg"]), std::slice::from_ref(&root));
+        assert_eq!(
+            describe(&["pages/1.jpg"]),
+            [(
+                "Chapter 1 fix/pages".to_owned(),
+                "pages".to_owned(),
+                Some(1)
+            )]
+        );
+        assert_eq!(
+            describe(&["1.jpg", "Chapter 2/1.jpg", "Chapter 3/1.jpg"]),
+            [
+                root,
+                (
+                    "Chapter 1 fix/Chapter 2".to_owned(),
+                    "Chapter 2".to_owned(),
+                    Some(2)
+                ),
+                (
+                    "Chapter 1 fix/Chapter 3".to_owned(),
+                    "Chapter 3".to_owned(),
+                    Some(3)
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn labels_are_picked_and_filtered_by() {
+        let folders = || given(&["n/Chapter 1", "n/Chapter 1 fix"]);
+
+        let archives = |page: &str| {
+            let mut books = archived("n/Chapter 1.zip", &[page]);
+            books.extend(archived("n/Chapter 1 fix.zip", &[page]));
+            books
+        };
+
+        let sources: [&dyn Fn() -> _; 3] = [&folders, &|| archives("1.jpg"), &|| {
+            archives("Chapter 1/1.jpg")
+        }];
+
+        for books in sources {
+            for pick in ["fix", "/fix/", "/fix/=last"] {
+                let state = grouped(&["-p", pick], books());
+                assert_eq!(state.volumes.len(), 1);
+                assert_eq!(state.volumes[0].books.len(), 2);
+
+                let picked = state.volumes[0].selected().unwrap();
+                assert!(picked.label.contains("fix"), "{pick}: {}", picked.label);
+            }
+
+            let state = grouped(&["-i", "fix"], books());
+            assert!(matches!(labels(&state)[..], [a] if a.contains("fix")));
+
+            let state = grouped(&["-e", "/fix/"], books());
+            assert!(matches!(labels(&state)[..], [a] if !a.contains("fix")));
+
+            let state = grouped(&["-i", "Ch..ter"], books());
+            assert_eq!(labels(&state).len(), 2);
+        }
+    }
+
+    #[test]
+    fn labels_are_not_series_names() {
+        let mut books = given(&["n/Chapter 1"]);
+        books.extend(archived("n/Chapter 2.zip", &["1.jpg"]));
+        assert!(grouped(&[], books).names.is_empty());
+
+        let state = grouped(&[], archived("n/Chapter 1.zip", &["Series/1.jpg"]));
+        assert!(state.names.iter().eq(["Series"]));
+    }
+
+    #[test]
+    fn unresolved_picks_show_labels() {
+        let mut state = grouped(&[], given(&["n/Chapter 1", "n/Chapter 1 fix"]));
+        state.name = Some("Series".to_owned());
+
+        let recorder = Recorder::new();
+        assert!(!check_picks(&recorder, &state));
+        let described = recorder.end();
+
+        let diagnostics = described.diagnostics();
+        let notes = diagnostics[0].notes();
+        assert!(notes[0].starts_with("0: \"Chapter 1\" ("), "{notes:?}");
+        assert!(notes[1].starts_with("1: \"Chapter 1 fix\" ("), "{notes:?}");
+    }
+
+    #[test]
+    fn dots_without_numbers_are_patterns() {
+        for s in ["Ch..ter", "Ch..", "..ter", "Ch..=ter", "..=ter"] {
+            assert!(matches!(s.parse(), Ok(Pat::Regex(..))), "{s}");
+        }
+
+        for s in ["1..ter", "Ch..2", "1..=ter", "1..=", "99999999999.."] {
+            assert!(s.parse::<Pat>().is_err(), "{s}");
+        }
+
+        assert!(matches!("..".parse(), Ok(Pat::Full)));
+        assert!(matches!("1..".parse(), Ok(Pat::RangeOpen(1))));
+        assert!(matches!("..5".parse(), Ok(Pat::RangeTo(5))));
+        assert!(matches!("..=5".parse(), Ok(Pat::RangeToInclusive(5))));
+        assert!(matches!("1..5".parse(), Ok(Pat::Range(1, 5))));
+        assert!(matches!("1..=5".parse(), Ok(Pat::RangeInclusive(1, 5))));
     }
 }

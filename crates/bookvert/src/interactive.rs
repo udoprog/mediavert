@@ -156,7 +156,7 @@ impl VolumesView {
 
             let picked_info = if let Some(picked) = volume.picked {
                 if let Some(book) = volume.books.get(picked) {
-                    book.name.clone()
+                    book.label.clone()
                 } else {
                     String::new()
                 }
@@ -296,7 +296,7 @@ impl BooksView {
             let style = STYLES.normal_item_style(is_selected, is_picked);
 
             items.push(ListItem::new(Span::styled(
-                format!("{marker} {}", book.name),
+                format!("{marker} {}", book.label),
                 style,
             )));
 
@@ -674,4 +674,50 @@ impl App {
 
 fn pluralize<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
     if count == 1 { singular } else { plural }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::{BooksView, VolumesView};
+    use crate::state::{Book, BookSource, BookSourceType, State, Volume};
+
+    #[test]
+    fn shows_labels() {
+        let book = Book {
+            source: BookSource {
+                path: PathBuf::from("elsewhere"),
+                kind: BookSourceType::Directory,
+            },
+            label: "Chapter 1 fix".to_owned(),
+            name: String::new(),
+            pages: Vec::new(),
+            number: Some(1),
+            numbers: vec![1],
+        };
+
+        let mut state = State::default();
+        state.volumes.push(Volume {
+            number: 1,
+            books: vec![Rc::new(book)],
+            picked: Some(0),
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+
+        terminal
+            .draw(|frame| VolumesView::default().draw(&state, frame))
+            .unwrap();
+        assert!(terminal.backend().to_string().contains("Chapter 1 fix"));
+
+        terminal
+            .draw(|frame| BooksView::new(0, 0).draw(&state, frame))
+            .unwrap();
+        assert!(terminal.backend().to_string().contains("Chapter 1 fix"));
+    }
 }

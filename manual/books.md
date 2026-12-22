@@ -88,6 +88,17 @@ Rules that specify a `from` selector are checked before catch-all rules:
   matching the first candidate name (wrap in `/regex/` if it contains `,` or
   `=`).
 
+The name of a candidate, which is also what the picker shows, depends on where
+its pages are:
+
+* **A folder below the given path:** the folder relative to that path, such as
+  `raw/Chapter 1`.
+* **A folder given directly:** the folder's own name, such as `Chapter 1 fix`.
+* **The root of an archive:** the archive's name without its extension, such as
+  `Chapter 1 fix`.
+* **A folder inside of an archive:** the archive's name followed by the folder,
+  such as `Chapter 1 fix/pages`.
+
 Examples:
 
 ```sh
@@ -105,7 +116,9 @@ mediavert books -n -p "3=1,1..=5=most-pages,first" --name "My Series" --out out/
 
 Limit which volumes are converted with `--include` / `-i` and `--exclude` /
 `-e`. Each accepts a single volume number, a range (`1..10`, `..=10`, `..`), a
-`/regex/` matching the book name, or `full` to match every volume:
+`/regex/` matching the same names as `--pick`, or `full` to match
+every volume. Anything else is taken as a regular expression too, so `-i fix` is
+the same as `-i /fix/`:
 
 ```sh
 mediavert books --include 1..=10 --exclude /draft/ --out out/ raw/

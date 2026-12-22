@@ -85,6 +85,11 @@
 //!   zero-based index, or a regular expression picking the first matching
 //!   candidate (wrap in `/regex/` if it contains `,` or `=`).
 //!
+//! A candidate's name is its folder relative to the given path, or the folder's
+//! own name if it was given directly. In an archive it is the archive's name
+//! without its extension, followed by `/folder` for pages in a folder inside of
+//! it. `--include` and `--exclude` match the same names.
+//!
 //! Examples:
 //! - `-p most-pages` picks the match with the most pages for all volumes.
 //! - `-p 3=first` picks the first match for volume 3.

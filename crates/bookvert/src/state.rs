@@ -83,7 +83,10 @@ pub enum BookSourceType {
 pub struct Book {
     /// The directory where the book is located.
     pub source: BookSource,
-    /// The name of the book.
+    /// What patterns match and what is shown for the book, never empty.
+    pub label: String,
+    /// The name offered for the series, empty if the pages are directly in
+    /// the given folder or at the root of an archive.
     pub name: String,
     /// The pages in the book.
     pub pages: Vec<Page>,
