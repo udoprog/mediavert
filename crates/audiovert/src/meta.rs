@@ -500,25 +500,15 @@ fn copy_tag(source: &Tag, to: TagType) -> Tag {
         let total_key = match item.key() {
             ItemKey::TrackNumber => ItemKey::TrackTotal,
             ItemKey::DiscNumber => ItemKey::DiscTotal,
-            // Not every type of tag has a year of its own.
-            ItemKey::Year => {
-                if !tag.push(item.clone()) && source.get(ItemKey::RecordingDate).is_none() {
-                    tag.push(TagItem::new(ItemKey::RecordingDate, item.value().clone()));
+            key => {
+                if !tag.push(item.clone())
+                    && let Some(other) = fallback_key(key)
+                    && source.get(other).is_none()
+                    && let Some(value) = fallback_value(other, item.value())
+                {
+                    tag.push(TagItem::new(other, value));
                 }
 
-                continue;
-            }
-            // ID3v2 has comments but no descriptions, which is what a comment
-            // is commonly called in Vorbis comments.
-            ItemKey::Description => {
-                if !tag.push(item.clone()) && source.get(ItemKey::Comment).is_none() {
-                    tag.push(TagItem::new(ItemKey::Comment, item.value().clone()));
-                }
-
-                continue;
-            }
-            _ => {
-                tag.push(item.clone());
                 continue;
             }
         };
@@ -551,6 +541,34 @@ fn copy_tag(source: &Tag, to: TagType) -> Tag {
     }
 
     tag
+}
+
+/// The key to use instead of `key` in a type of tag which has no such key.
+fn fallback_key(key: ItemKey) -> Option<ItemKey> {
+    match key {
+        // Not every type of tag has a year of its own.
+        ItemKey::Year => Some(ItemKey::RecordingDate),
+        // ID3v2 has comments but no descriptions, which is what a comment is
+        // commonly called in Vorbis comments.
+        ItemKey::Description => Some(ItemKey::Comment),
+        // ID3v2 only has a BPM in whole numbers, which Vorbis comments lack.
+        ItemKey::Bpm => Some(ItemKey::IntegerBpm),
+        ItemKey::IntegerBpm => Some(ItemKey::Bpm),
+        // Any time stamps are kept, since losing them is worse than showing
+        // them.
+        ItemKey::Lyrics => Some(ItemKey::UnsyncLyrics),
+        _ => None,
+    }
+}
+
+/// Convert `value` to what `key` holds.
+fn fallback_value(key: ItemKey, value: &ItemValue) -> Option<ItemValue> {
+    if key != ItemKey::IntegerBpm {
+        return Some(value.clone());
+    }
+
+    let bpm = value.text()?.trim().parse::<f64>().ok()?.round();
+    (bpm.is_finite() && bpm >= 1.0).then(|| ItemValue::Text(format!("{bpm:.0}")))
 }
 
 /// Pick the tag to copy to a converted file.
@@ -870,6 +888,66 @@ mod tests {
         let vorbis = copy_tag(&flac, TagType::VorbisComments);
         assert_eq!(vorbis.get_string(ItemKey::Description), Some("Description"));
         assert_eq!(vorbis.get_string(ItemKey::Comment), None);
+    }
+
+    #[test]
+    fn bpm_is_copied_under_the_key_of_the_target() {
+        let copy = |from, key, value, to| copy_tag(&tag(from, &[(key, value)]), to);
+
+        for (value, expected) in [
+            ("128", Some("128")),
+            ("127.6", Some("128")),
+            (" 90.2 ", Some("90")),
+            ("fast", None),
+            ("NaN", None),
+            ("inf", None),
+            ("0", None),
+            ("-128", None),
+        ] {
+            let id3v2 = copy(TagType::VorbisComments, ItemKey::Bpm, value, TagType::Id3v2);
+            assert_eq!(id3v2.get_string(ItemKey::IntegerBpm), expected, "{value:?}");
+        }
+
+        let vorbis = copy(
+            TagType::Id3v2,
+            ItemKey::IntegerBpm,
+            "128",
+            TagType::VorbisComments,
+        );
+        assert_eq!(vorbis.get_string(ItemKey::Bpm), Some("128"));
+    }
+
+    #[test]
+    fn lyrics_are_copied_as_unsynchronized_lyrics() {
+        let text = "[00:01.00]First line\n[00:02.00]Second line";
+        let flac = tag(TagType::VorbisComments, &[(ItemKey::Lyrics, text)]);
+
+        let id3v2 = copy_tag(&flac, TagType::Id3v2);
+        assert_eq!(id3v2.get_string(ItemKey::UnsyncLyrics), Some(text));
+    }
+
+    #[test]
+    fn value_under_the_fallback_key_wins() {
+        for (key, other, to) in [
+            (ItemKey::Bpm, ItemKey::IntegerBpm, TagType::Id3v2),
+            (ItemKey::IntegerBpm, ItemKey::Bpm, TagType::VorbisComments),
+            (ItemKey::Lyrics, ItemKey::UnsyncLyrics, TagType::Id3v2),
+        ] {
+            // A tag of the source type doesn't necessarily accept both keys.
+            let mut source = Tag::new(if to == TagType::Id3v2 {
+                TagType::VorbisComments
+            } else {
+                TagType::Id3v2
+            });
+
+            for (key, value) in [(key, "100"), (other, "200")] {
+                source.push_unchecked(TagItem::new(key, ItemValue::Text(value.to_owned())));
+            }
+
+            let copy = copy_tag(&source, to);
+            let values = copy.get_strings(other).collect::<Vec<_>>();
+            assert_eq!(values, ["200"], "{key:?}");
+        }
     }
 
     #[test]

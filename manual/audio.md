@@ -113,7 +113,9 @@ any other tags in the file, such as APE, ID3v1 or RIFF INFO. Use
 tags only for files with metadata errors. By default `ffmpeg` copies tags with
 `-map_metadata`; pass `--meta-internal` to write tags with the built-in `lofty`
 tagger instead. Covers are kept in `mp3`, `flac` and `ogg` files either way, but
-in `aac` files only with `--meta-internal`.
+in `aac` files only with `--meta-internal`. The built-in tagger does not keep a
+performer, license, script or R128 gain in `mp3`, `aac` and `wav` files, since
+ID3v2 has no key for them.
 
 ## Custom conversion rules and bitrates
 
