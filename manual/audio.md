@@ -95,7 +95,9 @@ mediavert audio --meta -D -k examples/unsorted --to examples/sorted
 
 A track missing any required tag (year, album, artist, title, or track number)
 is reported as an error, which aborts the run before anything is written. Pass
-`--keep-going` / `-k` to skip such tracks and go on with the rest. Use
+`--keep-going` / `-k` to skip such tracks and go on with the rest. What the main
+kind of tag of a format lacks, such as ID3v2 in `mp3` and `wav`, is taken from
+any other tags in the file, such as APE, ID3v1 or RIFF INFO. Use
 `--meta-dump` to print tags for processed files, or `--meta-dump-error` to print
 tags only for files with metadata errors. By default `ffmpeg` copies tags with
 `-map_metadata 0`; pass `--meta-internal` to write tags with the built-in

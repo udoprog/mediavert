@@ -1,5 +1,4 @@
 use core::fmt::Write;
-use core::str::FromStr;
 
 use std::borrow::Cow;
 use std::io::Cursor;
@@ -9,7 +8,7 @@ use jiff::civil::Date;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::probe::Probe;
-use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
+use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 
 use crate::config::{Db, Source};
 use crate::error::{Context, Message, Result};
@@ -54,28 +53,36 @@ impl Parts {
 
         let meta = tagged.get_or_insert(Meta { file });
 
-        let Some(tag) = meta.file.primary_tag() else {
-            errors.push("missing primary tag".to_string());
-            return Ok(None);
-        };
+        let tags = by_preference(meta.file.tags(), meta.file.primary_tag_type());
+
+        Ok(Self::from_tags(&tags, errors))
+    }
+
+    /// Read each part from the first of `tags` which has it.
+    fn from_tags(tags: &[&Tag], errors: &mut Vec<String>) -> Option<Self> {
+        if tags.is_empty() {
+            errors.push("missing tags".to_string());
+            return None;
+        }
 
         /// A priority container.
         struct Prio<T> {
             /// Current value.
             value: Option<T>,
-            /// Priority of the current value. Lower is better.
-            prio: u32,
+            /// Index of the tag and priority in it of the current value. Lower
+            /// is better.
+            prio: (usize, u32),
         }
 
         impl<T> Prio<T> {
             fn new() -> Self {
                 Self {
                     value: None,
-                    prio: u32::MAX,
+                    prio: (usize::MAX, u32::MAX),
                 }
             }
 
-            fn update(&mut self, new: Option<T>, prio: u32) {
+            fn update(&mut self, new: Option<T>, prio: (usize, u32)) {
                 if let Some(new) = new
                     && prio < self.prio
                 {
@@ -95,15 +102,17 @@ impl Parts {
             ) => {
                 $(let mut $name = Prio::new();)*
 
-                for item in tag.items() {
-                    let value = item.value();
+                for (index, tag) in tags.iter().enumerate() {
+                    for item in tag.items() {
+                        let value = item.value();
 
-                    match item.key() {
-                        $($(ItemKey::$key =>  {
-                            $name.update($parse(value), $priority);
-                        })*)*
-                        _ => {},
-                    };
+                        match item.key() {
+                            $($(ItemKey::$key =>  {
+                                $name.update($parse(value), (index, $priority));
+                            })*)*
+                            _ => {},
+                        };
+                    }
                 }
             };
         }
@@ -125,16 +134,16 @@ impl Parts {
             title = text {
                 TrackTitle = 1,
             },
-            track = parse {
+            track = number {
                 TrackNumber = 1,
             },
             media_type = text {
                 OriginalMediaType = 1,
             },
-            disc_number = parse {
+            disc = pair {
                 DiscNumber = 1,
             },
-            disc_total = parse {
+            disc_total = number {
                 DiscTotal = 1,
             },
         }
@@ -145,66 +154,51 @@ impl Parts {
         }
 
         fn year_like(value: &ItemValue) -> Option<i16> {
-            let s = value.text()?;
-            let s = s.trim();
-
-            if let Ok(date) = s.parse::<Date>() {
-                return Some(date.year());
-            }
-
-            if let Ok(year) = s.parse::<i16>() {
-                return Some(year);
-            }
-
-            None
+            parse_year(value.text()?)
         }
 
-        fn parse<T>(value: &ItemValue) -> Option<T>
-        where
-            T: FromStr,
-        {
-            let s = value.text()?;
-            T::from_str(s).ok()
+        fn pair(value: &ItemValue) -> Option<(u32, Option<u32>)> {
+            parse_pair(value.text()?)
         }
 
-        let mut value = || {
-            if year.value.is_none() {
-                errors.push("missing year".to_string());
-            }
+        fn number(value: &ItemValue) -> Option<u32> {
+            Some(pair(value)?.0)
+        }
 
-            if album.value.is_none() {
-                errors.push("missing album".to_string());
-            }
+        if year.value.is_none() {
+            errors.push("missing year".to_string());
+        }
 
-            if artist.value.is_none() {
-                errors.push("missing artist".to_string());
-            }
+        if album.value.is_none() {
+            errors.push("missing album".to_string());
+        }
 
-            if title.value.is_none() {
-                errors.push("missing title".to_string());
-            }
+        if artist.value.is_none() {
+            errors.push("missing artist".to_string());
+        }
 
-            if track.value.is_none() {
-                errors.push("missing track number".to_string());
-            }
+        if title.value.is_none() {
+            errors.push("missing title".to_string());
+        }
 
-            let set = match (disc_number.value, disc_total.value) {
-                (Some(n), Some(total)) => Some((n, total)),
-                _ => None,
-            };
+        if track.value.is_none() {
+            errors.push("missing track number".to_string());
+        }
 
-            Some(Self {
-                year: year.value?,
-                artist: artist.value?.to_owned(),
-                album: album.value?.to_owned(),
-                track: track.value?,
-                title: title.value?.to_owned(),
-                media_type: media_type.value.map(str::to_owned),
-                set,
-            })
+        let set = match disc.value {
+            Some((n, total)) => disc_total.value.or(total).map(|total| (n, total)),
+            None => None,
         };
 
-        Ok(value())
+        Some(Self {
+            year: year.value?,
+            artist: artist.value?.to_owned(),
+            album: album.value?.to_owned(),
+            track: track.value?,
+            title: title.value?.to_owned(),
+            media_type: media_type.value.map(str::to_owned),
+            set,
+        })
     }
 
     /// Append parts to a buffer.
@@ -249,6 +243,52 @@ impl Parts {
             ),
         );
     }
+}
+
+/// Order `tags` by which to read a value from first, starting with the primary
+/// one. The ones which cut values short or only have a few come last.
+fn by_preference(tags: &[Tag], primary: TagType) -> Vec<&Tag> {
+    let mut tags = tags.iter().collect::<Vec<_>>();
+
+    tags.sort_by_key(|tag| match tag.tag_type() {
+        ty if ty == primary => 0,
+        TagType::Lyrics3v2 => 2,
+        TagType::Id3v1 => 3,
+        TagType::Lyrics3 => 4,
+        _ => 1,
+    });
+
+    tags
+}
+
+/// Parse the year which a full or partial date starts with.
+fn parse_year(s: &str) -> Option<i16> {
+    let s = s.trim();
+
+    // This includes dates without separators, like `20080501`.
+    if let Ok(date) = s.parse::<Date>() {
+        return Some(date.year());
+    }
+
+    let (year, rest) = s.split_at_checked(4)?;
+
+    if !year.bytes().all(|b| b.is_ascii_digit())
+        || !(rest.is_empty() || rest.starts_with(['-', '/', '.', ' ', 'T']))
+    {
+        return None;
+    }
+
+    year.parse().ok()
+}
+
+/// Parse a number which might be followed by a total, like `1/12`.
+fn parse_pair(s: &str) -> Option<(u32, Option<u32>)> {
+    let (number, total) = match s.split_once('/') {
+        Some((number, total)) => (number, total.trim().parse().ok()),
+        None => (s, None),
+    };
+
+    Some((number.trim().parse().ok()?, total))
 }
 
 fn push_sanitized(path: &mut PathBuf, s: &str) {
@@ -392,8 +432,7 @@ impl Meta {
     }
 
     pub(crate) fn tag_file(&self, to: Format, path: &Path) -> Result<()> {
-        // First try to copy tags immediately.
-        let Some(source_tag) = self.file.primary_tag() else {
+        let Some(source_tag) = tag_to_copy(self.file.tags(), self.file.primary_tag_type()) else {
             return Ok(());
         };
 
@@ -437,6 +476,13 @@ impl Meta {
     }
 }
 
+/// Pick the tag to copy to a converted file.
+fn tag_to_copy(tags: &[Tag], primary: TagType) -> Option<&Tag> {
+    by_preference(tags, primary)
+        .into_iter()
+        .find(|tag| !tag.is_empty())
+}
+
 fn dump_tag_item(out: &mut String, indent: &str, item: &TagItem) {
     _ = writeln!(out, "{indent}  {:?}:", item.key());
 
@@ -474,7 +520,196 @@ fn repr_tag_type(ty: TagType) -> &'static str {
 mod tests {
     use std::path::{Component, PathBuf};
 
-    use super::{MAX_COMPONENT_LEN, push_sanitized, sanitize};
+    use lofty::tag::{ItemKey, Tag, TagType};
+
+    use super::{
+        MAX_COMPONENT_LEN, Parts, by_preference, parse_pair, parse_year, push_sanitized, sanitize,
+        tag_to_copy,
+    };
+
+    fn tag(ty: TagType, items: &[(ItemKey, &str)]) -> Tag {
+        let mut tag = Tag::new(ty);
+
+        for &(key, value) in items {
+            assert!(tag.insert_text(key, value.to_owned()), "{key:?}");
+        }
+
+        tag
+    }
+
+    /// The path made from `tags`, or what is missing.
+    fn path(tags: &[Tag], primary: TagType) -> Result<PathBuf, Vec<String>> {
+        let mut errors = Vec::new();
+
+        let Some(parts) = Parts::from_tags(&by_preference(tags, primary), &mut errors) else {
+            return Err(errors);
+        };
+
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut path = PathBuf::new();
+        parts.append_to(&mut path);
+        Ok(path)
+    }
+
+    #[test]
+    fn years() {
+        for s in [
+            "2008",
+            " 2008 ",
+            "2008-05",
+            "2008-05-01",
+            "2008-05-01T07:00:00Z",
+            "2008/05/01",
+            "2008.05.01",
+            "2008 05",
+            "2008T",
+            "20080501",
+        ] {
+            assert_eq!(parse_year(s), Some(2008), "{s:?}");
+        }
+
+        for s in [
+            "", "-", "208", "20081", "2008a", "200é", "05-2008", "May 2008", "-2008", "+200",
+        ] {
+            assert_eq!(parse_year(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn numbers() {
+        assert_eq!(parse_pair("1"), Some((1, None)));
+        assert_eq!(parse_pair(" 1"), Some((1, None)));
+        assert_eq!(parse_pair("01 "), Some((1, None)));
+        assert_eq!(parse_pair("1/12"), Some((1, Some(12))));
+        assert_eq!(parse_pair(" 1 / 12 "), Some((1, Some(12))));
+        assert_eq!(parse_pair("1/"), Some((1, None)));
+
+        for s in ["", " ", "/12", "A1", "1 2", "-1"] {
+            assert_eq!(parse_pair(s), None, "{s:?}");
+        }
+    }
+
+    #[test]
+    fn tags_which_are_not_primary_are_read() {
+        let info = tag(
+            TagType::RiffInfo,
+            &[
+                (ItemKey::TrackTitle, "Title"),
+                (ItemKey::TrackArtist, "Artist"),
+                (ItemKey::AlbumTitle, "Album"),
+                (ItemKey::TrackNumber, "1/12"),
+                (ItemKey::RecordingDate, "2008-05"),
+            ],
+        );
+
+        assert_eq!(
+            path(&[info], TagType::Id3v2),
+            Ok(PathBuf::from(
+                "Artist/Album (2008)/Artist - Album - 01 - Title"
+            ))
+        );
+
+        assert_eq!(path(&[], TagType::Id3v2), Err(vec!["missing tags".into()]));
+    }
+
+    #[test]
+    fn primary_tag_is_completed_by_the_others() {
+        let id3v1 = tag(
+            TagType::Id3v1,
+            &[
+                (ItemKey::TrackTitle, "Cut sho"),
+                (ItemKey::AlbumTitle, "Cut sho"),
+                (ItemKey::TrackArtist, "Cut sho"),
+                (ItemKey::TrackNumber, "3"),
+            ],
+        );
+
+        let ape = tag(
+            TagType::Ape,
+            &[
+                // A better kind of artist than the primary tag has.
+                (ItemKey::AlbumArtist, "Other artist"),
+                (ItemKey::AlbumTitle, "Album"),
+                (ItemKey::RecordingDate, "2001"),
+            ],
+        );
+
+        let id3v2 = tag(
+            TagType::Id3v2,
+            &[
+                (ItemKey::TrackTitle, "Title"),
+                (ItemKey::TrackArtist, "Artist"),
+                (ItemKey::AlbumTitle, " "),
+                (ItemKey::RecordingDate, "unknown"),
+            ],
+        );
+
+        assert_eq!(
+            path(&[id3v1, ape, id3v2.clone()], TagType::Id3v2),
+            Ok(PathBuf::from(
+                "Artist/Album (2001)/Artist - Album - 03 - Title"
+            ))
+        );
+
+        assert_eq!(
+            path(&[id3v2], TagType::Id3v2),
+            Err(vec![
+                "missing year".into(),
+                "missing album".into(),
+                "missing track number".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn discs() {
+        for (number, total, expected) in [
+            (" 1 ", Some(" 2 "), true),
+            ("1 / 2", None, true),
+            ("1", Some("1"), false),
+            ("1", None, false),
+        ] {
+            let mut tag = tag(
+                TagType::VorbisComments,
+                &[
+                    (ItemKey::TrackTitle, "Title"),
+                    (ItemKey::TrackArtist, "Artist"),
+                    (ItemKey::AlbumTitle, "Album"),
+                    (ItemKey::TrackNumber, " 1"),
+                    (ItemKey::RecordingDate, "2008"),
+                    (ItemKey::DiscNumber, number),
+                ],
+            );
+
+            if let Some(total) = total {
+                tag.insert_text(ItemKey::DiscTotal, total.to_owned());
+            }
+
+            let path = path(&[tag], TagType::VorbisComments).unwrap();
+            assert_eq!(path.components().count(), if expected { 4 } else { 3 });
+            assert_eq!(path.starts_with("Artist/Album (2008)/01"), expected);
+        }
+    }
+
+    #[test]
+    fn tag_which_is_there_is_copied() {
+        let title = &[(ItemKey::TrackTitle, "Title")];
+
+        let tags = [
+            tag(TagType::Id3v1, title),
+            tag(TagType::Ape, title),
+            tag(TagType::Id3v2, title),
+        ];
+
+        let copied = |tags| tag_to_copy(tags, TagType::Id3v2).map(Tag::tag_type);
+        assert_eq!(copied(&tags), Some(TagType::Id3v2));
+        assert_eq!(copied(&tags[..2]), Some(TagType::Ape));
+        assert_eq!(copied(&tags[..1]), Some(TagType::Id3v1));
+        assert_eq!(copied(&[]), None);
+
+        let tags = [tag(TagType::RiffInfo, title), Tag::new(TagType::Id3v2)];
+        assert_eq!(copied(&tags), Some(TagType::RiffInfo));
+    }
 
     #[test]
     fn unchanged() {
