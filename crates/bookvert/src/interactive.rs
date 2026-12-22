@@ -1,5 +1,7 @@
+use std::ops::ControlFlow;
+
 use ratatui::Frame;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -361,10 +363,14 @@ impl NameView {
         }
     }
 
+    fn is_editing(&self) -> bool {
+        self.editing && self.index == 0
+    }
+
     fn update(&mut self, key: KeyEvent, state: &mut State) -> ViewEvent {
         use KeyCode::{Char, Down, Enter, Esc, Left, Up};
 
-        let editing = self.editing && self.index == 0;
+        let editing = self.is_editing();
 
         match key.code {
             Up if !editing => {
@@ -426,7 +432,7 @@ impl NameView {
     }
 
     fn draw(&mut self, state: &State, frame: &mut Frame) {
-        let editing = self.editing && self.index == 0;
+        let editing = self.is_editing();
 
         let header = Line::from(vec![
             Span::styled("Set Name", STYLES.header_style()),
@@ -589,6 +595,22 @@ enum View {
     Confirm(ConfirmView),
 }
 
+impl View {
+    fn update(&mut self, key: KeyEvent, state: &mut State) -> ViewEvent {
+        match self {
+            View::Volumes(v) => v.update(key, state),
+            View::Books(v) => v.update(key, state),
+            View::Name(v) => v.update(key, state),
+            View::Confirm(v) => v.update(key, state),
+        }
+    }
+
+    /// Whether keys are going to a text input, which has its own shortcuts.
+    fn is_editing(&self) -> bool {
+        matches!(self, View::Name(v) if v.is_editing())
+    }
+}
+
 /// The interactive application of bookvert.
 #[derive(Default)]
 pub struct App {
@@ -598,13 +620,17 @@ pub struct App {
 impl App {
     /// Run the interactive application.
     pub fn run(&mut self, state: &mut State) -> Result<bool> {
-        self.views.clear();
-        self.views.push(View::Volumes(VolumesView::default()));
+        self.reset();
 
         let mut terminal = ratatui::init();
         let outcome = self.run_loop(&mut terminal, state);
         ratatui::restore();
         outcome
+    }
+
+    fn reset(&mut self) {
+        self.views.clear();
+        self.views.push(View::Volumes(VolumesView::default()));
     }
 
     fn run_loop(
@@ -636,39 +662,61 @@ impl App {
                 continue;
             }
 
-            let ev = match view {
-                View::Volumes(v) => v.update(key, state),
-                View::Books(v) => v.update(key, state),
-                View::Name(v) => v.update(key, state),
-                View::Confirm(v) => v.update(key, state),
-            };
-
-            match ev {
-                ViewEvent::PushView(view) => {
-                    self.views.push(view);
-                }
-                ViewEvent::PopView => {
-                    self.views.pop();
-                }
-                ViewEvent::PopAndSelectNext => {
-                    self.views.pop();
-
-                    if let Some(View::Volumes(v)) = self.views.last_mut()
-                        && let Some(category) =
-                            state.volumes.iter().position(|c| c.picked.is_none())
-                    {
-                        v.index = category.saturating_add(2);
-                        self.views.push(View::Books(BooksView::new(category, 0)));
-                    }
-                }
-                ViewEvent::Finish => {
-                    break true;
-                }
-                ViewEvent::None => {}
+            if let ControlFlow::Break(outcome) = self.handle_key(key, state) {
+                break outcome;
             }
         };
 
         Ok(outcome)
+    }
+
+    /// Apply a key press, breaking with whether to run once the picker is done.
+    fn handle_key(&mut self, key: KeyEvent, state: &mut State) -> ControlFlow<bool> {
+        // Raw mode delivers Ctrl-C as a key instead of an interrupt.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return ControlFlow::Break(false);
+        }
+
+        let Some(view) = self.views.last_mut() else {
+            return ControlFlow::Break(false);
+        };
+
+        let modified = key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+        if modified && !view.is_editing() {
+            return ControlFlow::Continue(());
+        }
+
+        match view.update(key, state) {
+            ViewEvent::PushView(view) => {
+                self.views.push(view);
+            }
+            ViewEvent::PopView => {
+                self.views.pop();
+            }
+            ViewEvent::PopAndSelectNext => {
+                self.views.pop();
+
+                if let Some(View::Volumes(v)) = self.views.last_mut()
+                    && let Some(category) = state.volumes.iter().position(|c| c.picked.is_none())
+                {
+                    v.index = category.saturating_add(2);
+                    self.views.push(View::Books(BooksView::new(category, 0)));
+                }
+            }
+            ViewEvent::Finish => {
+                return ControlFlow::Break(true);
+            }
+            ViewEvent::None => {}
+        }
+
+        if self.views.is_empty() {
+            return ControlFlow::Break(false);
+        }
+
+        ControlFlow::Continue(())
     }
 }
 
@@ -678,13 +726,15 @@ fn pluralize<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::ControlFlow;
     use std::path::PathBuf;
     use std::rc::Rc;
 
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use super::{BooksView, VolumesView};
+    use super::{App, BooksView, View, VolumesView};
     use crate::state::{Book, BookSource, BookSourceType, State, Volume};
 
     #[test]
@@ -719,5 +769,198 @@ mod tests {
             .draw(|frame| BooksView::new(0, 0).draw(&state, frame))
             .unwrap();
         assert!(terminal.backend().to_string().contains("Chapter 1 fix"));
+    }
+
+    const CONTINUE: ControlFlow<bool> = ControlFlow::Continue(());
+    const CANCEL: ControlFlow<bool> = ControlFlow::Break(false);
+    const RUN: ControlFlow<bool> = ControlFlow::Break(true);
+
+    fn volumes(picks: &[Option<usize>]) -> State {
+        let mut state = State::default();
+
+        for (number, &picked) in (1..).zip(picks) {
+            let book = Rc::new(Book {
+                source: BookSource {
+                    path: PathBuf::from("elsewhere"),
+                    kind: BookSourceType::Directory,
+                },
+                label: "Chapter".to_owned(),
+                name: String::new(),
+                pages: Vec::new(),
+                number: Some(number),
+                numbers: vec![number],
+            });
+
+            state.volumes.push(Volume {
+                number,
+                books: vec![book.clone(), book],
+                picked,
+            });
+        }
+
+        state
+    }
+
+    fn app() -> App {
+        let mut app = App::default();
+        app.reset();
+        app
+    }
+
+    fn send(app: &mut App, state: &mut State, code: KeyCode) -> ControlFlow<bool> {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), state)
+    }
+
+    /// Press a key which leaves the picker running.
+    #[track_caller]
+    fn press(app: &mut App, state: &mut State, code: KeyCode) {
+        assert_eq!(send(app, state, code), CONTINUE);
+    }
+
+    fn chord(
+        app: &mut App,
+        state: &mut State,
+        c: char,
+        modifiers: KeyModifiers,
+    ) -> ControlFlow<bool> {
+        app.handle_key(KeyEvent::new(KeyCode::Char(c), modifiers), state)
+    }
+
+    fn picks(state: &State) -> Vec<Option<usize>> {
+        state.volumes.iter().map(|v| v.picked).collect()
+    }
+
+    fn volumes_index(app: &App) -> Option<usize> {
+        match app.views.first() {
+            Some(View::Volumes(v)) => Some(v.index),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn ctrl_c_cancels_from_every_view() {
+        let ctrl_c = |app: &mut App, state: &mut State| {
+            assert_eq!(chord(app, state, 'c', KeyModifiers::CONTROL), CANCEL);
+            assert_eq!(picks(state), [Some(0), None]);
+        };
+
+        let mut state = volumes(&[Some(0), None]);
+
+        // On the row of a picked volume.
+        let mut a = app();
+        press(&mut a, &mut state, KeyCode::Down);
+        ctrl_c(&mut a, &mut state);
+
+        // Choosing a book.
+        press(&mut a, &mut state, KeyCode::Enter);
+        assert!(matches!(a.views.last(), Some(View::Books(..))));
+        ctrl_c(&mut a, &mut state);
+
+        // Choosing a name, then typing one.
+        let mut a = app();
+        press(&mut a, &mut state, KeyCode::Enter);
+        assert!(matches!(a.views.last(), Some(View::Name(..))));
+        ctrl_c(&mut a, &mut state);
+        press(&mut a, &mut state, KeyCode::Enter);
+        assert!(a.views.last().is_some_and(View::is_editing));
+        ctrl_c(&mut a, &mut state);
+
+        // Confirming an incomplete selection.
+        state.name = Some("Name".to_owned());
+        let mut a = app();
+        press(&mut a, &mut state, KeyCode::Char('x'));
+        assert!(matches!(a.views.last(), Some(View::Confirm(..))));
+        ctrl_c(&mut a, &mut state);
+    }
+
+    #[test]
+    fn views_ignore_modified_keys() {
+        let mut state = volumes(&[Some(0)]);
+        state.name = Some("Name".to_owned());
+
+        let mut a = app();
+        press(&mut a, &mut state, KeyCode::Down);
+
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            for c in ['x', 'q', 'j', 'k', 'o'] {
+                assert_eq!(chord(&mut a, &mut state, c, modifiers), CONTINUE);
+            }
+        }
+
+        assert_eq!(chord(&mut a, &mut state, 'c', KeyModifiers::ALT), CONTINUE);
+        assert_eq!(picks(&state), [Some(0)]);
+        assert_eq!(volumes_index(&a), Some(2));
+        assert_eq!(a.views.len(), 1);
+    }
+
+    #[test]
+    fn text_input_keeps_its_shortcuts() {
+        let mut state = volumes(&[None]);
+        let mut a = app();
+        press(&mut a, &mut state, KeyCode::Enter);
+        press(&mut a, &mut state, KeyCode::Enter);
+
+        for c in "one two".chars() {
+            press(&mut a, &mut state, KeyCode::Char(c));
+        }
+
+        // Deletes the previous word.
+        let deleted = chord(&mut a, &mut state, 'w', KeyModifiers::CONTROL);
+        assert_eq!(deleted, CONTINUE);
+        press(&mut a, &mut state, KeyCode::Enter);
+        assert_eq!(state.name.as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn clears_picks() {
+        for key in [KeyCode::Char('c'), KeyCode::Delete, KeyCode::Backspace] {
+            let mut state = volumes(&[Some(0), Some(1)]);
+            let mut a = app();
+            press(&mut a, &mut state, KeyCode::Down);
+            press(&mut a, &mut state, key);
+            assert_eq!(picks(&state), [None, Some(1)]);
+        }
+    }
+
+    #[test]
+    fn picking_moves_to_the_next_unpicked_volume() {
+        let mut state = volumes(&[None, Some(0), None]);
+        let mut a = app();
+        press(&mut a, &mut state, KeyCode::Down);
+        press(&mut a, &mut state, KeyCode::Enter);
+        press(&mut a, &mut state, KeyCode::Down);
+        press(&mut a, &mut state, KeyCode::Enter);
+
+        assert_eq!(picks(&state), [Some(1), Some(0), None]);
+        assert_eq!(volumes_index(&a), Some(4));
+        assert!(matches!(a.views.last(), Some(View::Books(v)) if v.category == 2));
+
+        press(&mut a, &mut state, KeyCode::Char('o'));
+        assert_eq!(picks(&state), [Some(1), Some(0), Some(0)]);
+        assert_eq!(a.views.len(), 1);
+    }
+
+    #[test]
+    fn running_without_a_name_asks_for_one() {
+        let mut state = volumes(&[Some(0)]);
+        let mut a = app();
+
+        press(&mut a, &mut state, KeyCode::Char('x'));
+        assert!(matches!(a.views.last(), Some(View::Name(..))));
+
+        press(&mut a, &mut state, KeyCode::Enter);
+        press(&mut a, &mut state, KeyCode::Char('n'));
+        press(&mut a, &mut state, KeyCode::Enter);
+
+        assert_eq!(state.name.as_deref(), Some("n"));
+        assert_eq!(send(&mut a, &mut state, KeyCode::Char('x')), RUN);
+    }
+
+    #[test]
+    fn quitting_cancels() {
+        for key in [KeyCode::Char('q'), KeyCode::Esc] {
+            let mut state = volumes(&[None]);
+            assert_eq!(send(&mut app(), &mut state, key), CANCEL);
+        }
     }
 }
