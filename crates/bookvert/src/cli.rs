@@ -43,9 +43,15 @@ enum BookLocation {
 /// A tool to perform batch conversion of books.
 #[derive(Parser)]
 pub struct Bookvert {
-    /// Output directory to write to.
-    #[arg(long, default_value = ".")]
-    out: PathBuf,
+    /// Output directory to write to [default: .]. If this is given and is below
+    /// a searched path it is left out, unless it or a directory inside of it is
+    /// itself given as a path.
+    ///
+    /// Where it is searched, a .cbz which this run would write is not used as a
+    /// source if its volume has another one. Without another one it is left as
+    /// it is, also with --force.
+    #[arg(long)]
+    out: Option<PathBuf>,
     /// Name of the series, which the output files are named after. If only one
     /// name is found among the books it is used, otherwise this has to be
     /// given or picked interactively.
@@ -142,6 +148,12 @@ pub struct Bookvert {
     /// symlinks to directories are only if they are given here.
     #[arg(default_value = ".")]
     path: Vec<PathBuf>,
+}
+
+impl Bookvert {
+    fn out_dir(&self) -> &Path {
+        self.out.as_deref().unwrap_or(Path::new("."))
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -630,7 +642,7 @@ pub fn entry(scope: &Scope, opts: &Bookvert) -> Result<()> {
     let mut unreadable = Unreadable::default();
 
     let step = scope.step("scanning");
-    let books = scan(&step, &opts.path, &mut unreadable);
+    let books = scan(&step, &opts.path, opts.out.as_deref(), &mut unreadable);
     step.ok();
 
     let unreadable = unreadable.places.len();
@@ -642,23 +654,6 @@ pub fn entry(scope: &Scope, opts: &Bookvert) -> Result<()> {
     if state.volumes.is_empty() {
         scope.warning("No books found or matched");
         return outcome(0, unreadable);
-    }
-
-    // Automatically determine name to use if possible.
-    'name: {
-        if let Some(name) = &opts.name {
-            state.name = Some(name.clone());
-            break 'name;
-        }
-
-        let mut it = state.names.iter();
-
-        if let Some(first) = it.next()
-            && it.next().is_none()
-        {
-            state.name = Some(first.to_string());
-            break 'name;
-        }
     }
 
     scope
@@ -715,6 +710,26 @@ fn place(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
+/// The directory `out` if it is strictly below the input `from_path`, spelled
+/// as when walking that. It holds what earlier runs wrote, so it is only
+/// searched if it, or a directory inside of it, is one of the `paths`.
+fn output_below(from_path: &Path, paths: &[PathBuf], out: &Path) -> Option<PathBuf> {
+    let canonical_dir = |path: &Path| path.canonicalize().ok().filter(|path| path.is_dir());
+
+    let out = canonical_dir(out)?;
+    let below = out.strip_prefix(canonical_dir(from_path)?).ok()?;
+
+    if paths
+        .iter()
+        .filter_map(|path| canonical_dir(path))
+        .any(|path| path.starts_with(&out))
+    {
+        return None;
+    }
+
+    Some(from_path.join(below))
+}
+
 /// The path which walking failed at, and the cause without that path.
 fn walk_error(e: &ignore::Error) -> (Option<&Path>, String) {
     let mut e = e;
@@ -747,20 +762,37 @@ struct Image<'a> {
     is_link: bool,
 }
 
-/// Finds the books in `paths`, from directories of images and from archives.
+/// Finds the books in `paths`, from directories of images and from archives,
+/// leaving out the output directory `out` if it is given and below them.
 fn scan(
     scope: &Scope,
     paths: &[PathBuf],
+    out: Option<&Path>,
     unreadable: &mut Unreadable,
 ) -> BTreeMap<BookLocation, Book> {
     let mut images = Vec::new();
     let mut archives = Vec::new();
     let mut linked_archives = Vec::new();
+    let mut noted = false;
 
     for from_path in paths {
         scope.activity(from_path.display());
 
+        let pruned = out.and_then(|out| output_below(from_path, paths, out));
+
+        if let Some(path) = &pruned
+            && !noted
+        {
+            scope.note(format_args!(
+                "Left out {}, the output directory, which is only searched if it is given as a path",
+                path.display()
+            ));
+
+            noted = true;
+        }
+
         let walk = WalkBuilder::new(from_path)
+            .filter_entry(move |entry| pruned.as_deref() != Some(entry.path()))
             .ignore(false)
             .git_ignore(false)
             .git_global(false)
@@ -1193,7 +1225,8 @@ fn archive_books(
 }
 
 /// Groups books into volumes by their number, keeping those `opts` includes,
-/// and picks a book for each volume where `picker` says which.
+/// settles the series name if there is only one, and picks a book for each
+/// volume where `picker` says which.
 fn group_books(
     scope: &Scope,
     opts: &Bookvert,
@@ -1261,24 +1294,177 @@ fn group_books(
     by_number.retain(|_, books| !books.is_empty());
 
     for (number, books) in by_number {
-        let mut volume = Volume {
+        state.volumes.push(Volume {
             number,
             books,
             picked: None,
+        });
+    }
+
+    let mut names = state.names.iter();
+
+    state.name = match (&opts.name, names.next(), names.next()) {
+        (Some(name), ..) => Some(name.clone()),
+        (None, Some(name), None) => Some(name.clone()),
+        _ => None,
+    };
+
+    leave_out_outputs(scope, opts, &mut state);
+
+    for volume in &mut state.volumes {
+        volume.picked = match volume.books.len() {
+            1 => Some(0),
+            _ => picker.pick(volume),
         };
-
-        if volume.books.len() == 1 {
-            volume.picked = Some(0);
-        } else {
-            volume.picked = picker.pick(&volume);
-        }
-
-        state.volumes.push(volume);
     }
 
     let count = state.volumes.len();
     scope.result(format_args!("{count} {}", plural(count, "volume")));
     state
+}
+
+/// The number of digits to write volume numbers with.
+fn volume_digits(opts: &Bookvert, volumes: &[Volume]) -> usize {
+    if opts.volume_digits != 0 {
+        return opts.volume_digits;
+    }
+
+    let max = volumes.iter().map(|v| v.number).max().unwrap_or(0);
+    max.checked_ilog10()
+        .map_or(1, |n| (n as usize).saturating_add(1))
+}
+
+/// The name of the file a volume is written to, without its extension.
+fn output_name(name: &str, number: u32, digits: usize) -> String {
+    format!("{name} {number:0digits$}")
+}
+
+/// The path of the .cbz archive `file_name` in the output directory, or `None`
+/// if that is outside of it.
+fn output_path(opts: &Bookvert, file_name: &str) -> Option<PathBuf> {
+    // The name may contain separators, which places the file in a
+    // subdirectory, but it must never leave --out.
+    if !Path::new(file_name)
+        .components()
+        .all(|part| matches!(part, Component::Normal(..)))
+    {
+        return None;
+    }
+
+    let mut target = opts.out_dir().join(file_name);
+    target.add_extension("cbz");
+    Some(target)
+}
+
+/// The place of a directory entry, which for a symlink is that of the link
+/// and not of what it points at.
+fn entry_place(path: &Path) -> Option<PathBuf> {
+    if !fs::symlink_metadata(path).ok()?.is_symlink() {
+        return path.canonicalize().ok();
+    }
+
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+
+    Some(parent.canonicalize().ok()?.join(path.file_name()?))
+}
+
+/// The files which volumes are written to, as far as they exist already.
+struct Outputs {
+    volumes: HashMap<PathBuf, u32>,
+}
+
+impl Outputs {
+    fn new(opts: &Bookvert, name: &str, volumes: &[Volume]) -> Self {
+        let digits = volume_digits(opts, volumes);
+
+        let volumes = volumes
+            .iter()
+            .filter_map(|volume| {
+                let target = output_path(opts, &output_name(name, volume.number, digits))?;
+                Some((entry_place(&target)?, volume.number))
+            })
+            .collect();
+
+        Self { volumes }
+    }
+
+    /// The number of the volume which is written to the file `book` is read
+    /// from.
+    fn volume_of(&self, book: &Book) -> Option<u32> {
+        if self.volumes.is_empty() || !matches!(book.source.kind, BookSourceType::Archive(..)) {
+            return None;
+        }
+
+        let path = &book.source.path;
+
+        [path.canonicalize().ok(), entry_place(path)]
+            .iter()
+            .flatten()
+            .find_map(|place| self.volumes.get(place))
+            .copied()
+    }
+}
+
+/// Leaves out the archives which are to be written, and are there since an
+/// earlier run. One which is all there is of its volume is kept, and that
+/// volume is done.
+fn leave_out_outputs(scope: &Scope, opts: &Bookvert, state: &mut State) {
+    let Some(name) = &state.name else {
+        return;
+    };
+
+    let outputs = Outputs::new(opts, name, &state.volumes);
+    let mut left_out = HashSet::new();
+
+    for volume in &mut state.volumes {
+        let number = volume.number;
+
+        // A number in the series name can group the output of another volume
+        // into this one. What was written by a run has no directories, so
+        // others are kept for the volumes which are inside of them.
+        volume.books.retain(|book| {
+            let is_other =
+                book.name.is_empty() && outputs.volume_of(book).is_some_and(|n| n != number);
+
+            if is_other {
+                left_out.insert(book.source.path.clone());
+            }
+
+            !is_other
+        });
+
+        let is_own = |book: &Rc<Book>| outputs.volume_of(book) == Some(number);
+
+        if volume.books.iter().all(is_own) {
+            volume.books.truncate(1);
+            continue;
+        }
+
+        volume.books.retain(|book| {
+            let is_own = is_own(book);
+
+            if is_own {
+                left_out.insert(book.source.path.clone());
+            }
+
+            !is_own
+        });
+    }
+
+    state.volumes.retain(|volume| !volume.books.is_empty());
+
+    if !left_out.is_empty() {
+        let count = left_out.len();
+
+        scope.note(format_args!(
+            "Left out {count} {} in {}, which this run writes from other sources",
+            plural(count, "archive"),
+            opts.out_dir().display()
+        ));
+    }
 }
 
 /// Settles the series name and a book for each volume, in the interactive
@@ -1358,12 +1544,20 @@ fn write_volumes(
     state: &State,
     volume_name: &str,
 ) -> Result<usize> {
-    let volume_digits = if opts.volume_digits == 0 {
-        let max = state.volumes.iter().map(|v| v.number).max().unwrap_or(0);
-        max.checked_ilog10().map_or(1, |n| n as usize + 1)
-    } else {
-        opts.volume_digits
-    };
+    let digits = volume_digits(opts, &state.volumes);
+    let outputs = Outputs::new(opts, volume_name, &state.volumes);
+
+    // Volumes which are written, and not just left as they are.
+    let written = state
+        .volumes
+        .iter()
+        .filter(|volume| {
+            volume
+                .selected()
+                .is_some_and(|book| outputs.volume_of(book) != Some(volume.number))
+        })
+        .map(|volume| volume.number)
+        .collect::<HashSet<_>>();
 
     let name = if opts.dry_run {
         "writing (dry run)"
@@ -1383,16 +1577,29 @@ fn write_volumes(
             return Err(Error::from(Message::Interrupted));
         }
 
-        let file_name = format!(
-            "{volume_name} {:0width$}",
-            volume.number,
-            width = volume_digits
-        );
-
+        let file_name = output_name(volume_name, volume.number, digits);
         let task = group.task(format_args!("{file_name}.cbz"));
+        let output_of = outputs.volume_of(book);
+
+        if output_of == Some(volume.number) {
+            task.skip("already done, it is its own source");
+            continue;
+        }
+
+        // Without `--force` that volume is not replaced.
+        let replaced = output_of.filter(|number| opts.force && written.contains(number));
 
         if task
-            .run(|scope| write_volume(scope, opts, volume_name, volume, book, &file_name))
+            .run(|scope| {
+                if let Some(number) = replaced {
+                    return Err(Error::from(Message::SourceIsOutput {
+                        path: book.source.path.clone(),
+                        number,
+                    }));
+                }
+
+                write_volume(scope, opts, volume_name, volume, book, &file_name)
+            })
             .is_err()
         {
             failed = failed.saturating_add(1);
@@ -1411,20 +1618,10 @@ fn write_volume(
     book: &Book,
     file_name: &str,
 ) -> Result<()> {
-    // The name may contain separators, which places the file in a
-    // subdirectory, but it must never leave --out.
-    if !Path::new(file_name)
-        .components()
-        .all(|part| matches!(part, Component::Normal(..)))
-    {
-        return Err(Error::from(Message::OutsideOutput {
-            name: escape(file_name).into_owned(),
-            out: opts.out.clone(),
-        }));
-    }
-
-    let mut target = opts.out.join(file_name);
-    target.add_extension("cbz");
+    let target = output_path(opts, file_name).with_context(|| Message::OutsideOutput {
+        name: escape(file_name).into_owned(),
+        out: opts.out_dir().to_owned(),
+    })?;
 
     let source = book.source.path.display();
     scope.activity(&source);
@@ -2605,5 +2802,181 @@ mod tests {
     fn the_current_directory_is_the_default() {
         assert_eq!(opts(&[]).path, [Path::new(".")]);
         assert_eq!(opts(&["a", "b"]).path, [Path::new("a"), Path::new("b")]);
+    }
+
+    /// The names of what is in `path`.
+    fn list(path: &Path) -> Vec<String> {
+        let mut names = fs::read_dir(path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// Runs on `paths` without the picker, returning the notes.
+    fn run_noted(dir: &Dir, out: &str, name: &str, args: &[&str], paths: &[&str]) -> Vec<String> {
+        let out = dir.path(out);
+        let mut opts = opts(&["-n", "--name", name]);
+        let parsed = self::opts(args);
+        opts.force = parsed.force;
+        opts.volume_digits = parsed.volume_digits;
+        opts.out = Some(out);
+        opts.path = paths.iter().map(|path| dir.path(path)).collect();
+
+        let recorder = Recorder::new();
+        entry(&recorder, &opts).unwrap();
+        let described = recorder.end();
+        described.notes().into_iter().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn output_in_the_input_can_be_written_again() {
+        // The numbers in the last name are what its archives are numbered by.
+        for name in ["X", "X v3"] {
+            for args in [&[][..], &["--force"], &["--volume-digits=1"]] {
+                let dir = Dir::new();
+
+                for n in 1..=3 {
+                    dir.write(&format!("in/Vol {n}/1.jpg"));
+                }
+
+                assert!(run_noted(&dir, "in", name, args, &["in"]).is_empty());
+                let files = list(&dir.path("in"));
+                assert_eq!(files.len(), 6, "{files:?}");
+
+                for _ in 0..2 {
+                    let notes = run_noted(&dir, "in", name, args, &["in"]);
+                    assert_eq!(notes.len(), 1, "{notes:?}");
+                    assert!(notes[0].starts_with("Left out 3 archives"), "{notes:?}");
+                    assert_eq!(list(&dir.path("in")), files);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn output_without_another_source_is_done() {
+        let dir = Dir::new();
+        dir.write("in/Vol 1/1.jpg");
+        dir.write("in/Vol 2/1.jpg");
+        run_noted(&dir, "in", "X", &[], &["in"]);
+        fs::remove_dir_all(dir.path("in/Vol 1")).unwrap();
+
+        let done = dir.path("in/X 001.cbz");
+        let before = fs::metadata(&done).unwrap().modified().unwrap();
+
+        for args in [&[][..], &["--force"]] {
+            let mut opts = opts(&["-n", "--name=X"]);
+            opts.force = !args.is_empty();
+            opts.out = Some(dir.path("in"));
+            opts.path = vec![dir.path("in")];
+
+            let recorder = Recorder::new();
+            entry(&recorder, &opts).unwrap();
+            let described = recorder.end();
+
+            let task = described.group("writing").task("X 001.cbz");
+            assert_eq!(
+                task.outcome(),
+                Outcome::Skipped("already done, it is its own source")
+            );
+            assert_eq!(fs::metadata(&done).unwrap().modified().unwrap(), before);
+            assert_eq!(list(&dir.path("in")), ["Vol 2", "X 001.cbz", "X 002.cbz"]);
+        }
+    }
+
+    #[test]
+    fn output_is_never_read_while_it_is_replaced() {
+        let dir = Dir::new();
+        dir.write("in/Vol 1/1.jpg");
+        dir.write("in/Vol 2/1.jpg");
+        run_noted(&dir, "in", "X", &[], &["in"]);
+
+        // As if the name was given in the picker.
+        let archive = || {
+            let mut book = book("", "X 001.cbz", 1);
+            book.source.path = dir.path("in/X 001.cbz");
+            book.source.kind = BookSourceType::Archive(Archive::Zip);
+            book.pages[0].path = RelativePathBuf::from("p0.jpg");
+            book
+        };
+
+        let volume = |number, book| Volume {
+            number,
+            books: vec![Rc::new(book)],
+            picked: Some(0),
+        };
+
+        let vol_1 = || book(dir.path("in").to_str().unwrap(), "Vol 1", 0);
+
+        for (first, second, failed) in [(archive(), archive(), 0), (vol_1(), archive(), 1)] {
+            let mut state = State::default();
+            state.volumes.push(volume(1, first));
+            state.volumes.push(volume(3, second));
+
+            let mut opts = opts(&["--force", "--dry-run"]);
+            opts.out = Some(dir.path("in"));
+
+            let recorder = Recorder::new();
+            let count = write_volumes(&recorder, &opts, &state, "X");
+            let described = recorder.end();
+            assert_eq!(count.unwrap(), failed);
+
+            if failed > 0 {
+                let task = described.group("writing (dry run)").task("X 003.cbz");
+                assert!(task.error().unwrap().starts_with("Refusing to read"));
+            }
+        }
+    }
+
+    #[test]
+    fn output_below_the_input_is_left_out() {
+        let dir = Dir::new();
+        dir.write("in/Vol 1/1.jpg");
+        assert!(run_noted(&dir, "in/out", "X", &[], &["in"]).is_empty());
+
+        for args in [&[][..], &["--force"]] {
+            // Another name, which its archives can't be told by.
+            for name in ["X", "Y"] {
+                let notes = run_noted(&dir, "in/../in/out", name, args, &["in", "in/../in"]);
+                assert_eq!(notes.len(), 1, "{notes:?}");
+                assert!(notes[0].contains("the output directory"), "{notes:?}");
+            }
+        }
+
+        assert_eq!(list(&dir.path("in/out")), ["X 001.cbz", "Y 001.cbz"]);
+    }
+
+    #[test]
+    fn current_directory_is_only_left_out_if_given_as_output() {
+        // Tests run in the directory of the crate, which is below this.
+        let paths = [PathBuf::from("..")];
+
+        for (args, left_out) in [(&[][..], 0), (&["--out", "."], 1)] {
+            let opts = opts(args);
+            assert_eq!(opts.out_dir(), Path::new("."));
+
+            let recorder = Recorder::new();
+            let mut unreadable = Unreadable::default();
+            super::scan(&recorder, &paths, opts.out.as_deref(), &mut unreadable);
+            let described = recorder.end();
+
+            let notes = described.notes();
+            assert_eq!(notes.len(), left_out, "{notes:?}");
+        }
+    }
+
+    #[test]
+    fn output_given_as_a_path_is_searched() {
+        for given in ["in/out", "in/out/Vol 2"] {
+            let dir = Dir::new();
+            dir.write("in/Vol 1/1.jpg");
+            dir.write("in/out/Vol 2/1.jpg");
+
+            assert!(run_noted(&dir, "in/out", "X", &[], &["in", given]).is_empty());
+            let files = list(&dir.path("in/out"));
+            assert_eq!(files, ["Vol 2", "X 001.cbz", "X 002.cbz"]);
+        }
     }
 }

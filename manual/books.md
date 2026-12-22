@@ -164,6 +164,25 @@ and `--summary`.
   renamed into place only when complete. Existing output files are never
   overwritten unless `--force` / `-f` is passed.
 
+## Running it again
+
+New chapters can be added by running the same command again, also when the
+output ends up among the inputs. A line says what was left out:
+
+* **Output below a scanned folder**, as with `--out out .`: the output folder is
+  not scanned, unless it or a folder inside of it is given as a path too. This
+  only goes for a folder given with `--out`. Without it the output is written to
+  the current directory, which is still scanned by `mediavert books ..`, since it
+  may well hold a book.
+* **Output in a scanned folder**, as with `mediavert books .`: a `.cbz` which
+  this run would write is not used as a source if its volume has another one. If
+  it is all there is of its volume, that volume is done. The file is then left
+  as it is, also with `--force`.
+
+Which files those are depends on the name and on `--volume-digits`. If the name
+is only given in the picker, the `.cbz` files from an earlier run are shown there
+as copies of their volumes. Picking one of them leaves it as it is.
+
 ## Inputs which can't be read
 
 A broken archive or a directory which can't be read is reported, and the other

@@ -66,6 +66,8 @@ pub(crate) enum Message {
     Renaming { from: PathBuf, to: PathBuf },
     #[message("Refusing to write {name} outside of {out}")]
     OutsideOutput { name: String, out: PathBuf },
+    #[message("Refusing to read {path}, which volume {number} replaces")]
+    SourceIsOutput { path: PathBuf, number: u32 },
     #[message("Pages missing from the source ({0})")]
     MissingPages(usize),
     #[message("Interrupted")]

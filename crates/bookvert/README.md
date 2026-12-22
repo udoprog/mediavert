@@ -55,6 +55,12 @@ such as a broken archive, is reported and skipped, and the run ends with an
 error once the other volumes are written. Symlinks to files are followed, but
 symlinks to directories are only if they are given as a path.
 
+The same command can be run again. A directory given with `--out` which is below
+a scanned one is left out, unless it is given as a path itself. Where the output
+is written to a directory which is scanned, a `.cbz` which is about to be written
+is not used as a source, and is left as it is if it is all there is of its
+volume.
+
 Each book gets a volume number from its folder name (or archive name, when
 an archive holds a single folder or pages at the archive root): the number
 after the first volume or chapter keyword (`vol`, `volume`, `v`, `ch`,
