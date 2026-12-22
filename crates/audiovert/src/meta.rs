@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use jiff::civil::Date;
 use lofty::config::WriteOptions;
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
+use lofty::picture::Picture;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
 
@@ -31,27 +32,7 @@ impl Parts {
         errors: &mut Vec<String>,
         tagged: &mut Option<Meta>,
     ) -> Result<Option<Self>> {
-        let file: TaggedFile = match source {
-            Source::File { file } => {
-                let path = db.file(*file)?;
-                lofty::read_from_path(path)
-                    .with_context(|| Message::ReadingAudio(path.to_path_buf()))?
-            }
-            Source::Archive { archive, path } => {
-                let contents = db.archive_contents(*archive, path)?;
-                let mut probe = Probe::new(Cursor::new(contents));
-
-                if let Some(file_type) = db.ext(source)?.and_then(FileType::from_ext) {
-                    probe = probe.set_file_type(file_type);
-                }
-
-                probe
-                    .read()
-                    .with_context(|| Message::ReadingAudioInArchive(path.clone()))?
-            }
-        };
-
-        let meta = tagged.get_or_insert(Meta { file });
+        let meta = tagged.insert(Meta::read(source, db)?);
 
         let tags = by_preference(meta.file.tags(), meta.file.primary_tag_type());
 
@@ -414,6 +395,30 @@ pub(super) struct Meta {
 }
 
 impl Meta {
+    pub(crate) fn read(source: &Source, db: &Db) -> Result<Self> {
+        let file = match source {
+            Source::File { file } => {
+                let path = db.file(*file)?;
+                lofty::read_from_path(path)
+                    .with_context(|| Message::ReadingAudio(path.to_path_buf()))?
+            }
+            Source::Archive { archive, path } => {
+                let contents = db.archive_contents(*archive, path)?;
+                let mut probe = Probe::new(Cursor::new(contents));
+
+                if let Some(file_type) = db.ext(source)?.and_then(FileType::from_ext) {
+                    probe = probe.set_file_type(file_type);
+                }
+
+                probe
+                    .read()
+                    .with_context(|| Message::ReadingAudioInArchive(path.clone()))?
+            }
+        };
+
+        Ok(Self { file })
+    }
+
     /// Get the total number of tags.
     pub(crate) fn len(&self) -> u32 {
         self.file.tags().iter().map(|tag| tag.item_count()).sum()
@@ -436,44 +441,107 @@ impl Meta {
             return Ok(());
         };
 
-        let mut probe =
-            Probe::open(path).with_context(|| Message::OpeningAudio(path.to_owned()))?;
-        probe = probe.set_file_type(format_file_type(to));
-
-        let mut existing = probe
-            .read()
-            .with_context(|| Message::OpeningAudio(path.to_owned()))?;
-
-        let tag_type = existing.primary_tag_type();
-
+        let mut existing = open(to, path)?;
+        let tag = copy_tag(source_tag, existing.primary_tag_type());
         existing.clear();
+        existing.insert_tag(tag);
+        save(&existing, path)
+    }
 
-        'done: {
-            // Primary method: try to insert the primary tag directly if it is
-            // identical to the source tag type.
-            if source_tag.tag_type() == tag_type {
-                existing.insert_tag(source_tag.clone());
-                break 'done;
+    /// The pictures of the first tag which has any.
+    pub(crate) fn pictures(&self) -> &[Picture] {
+        by_preference(self.file.tags(), self.file.primary_tag_type())
+            .into_iter()
+            .map(Tag::pictures)
+            .find(|pictures| !pictures.is_empty())
+            .unwrap_or_default()
+    }
+}
+
+/// Add `pictures` to the tags which the converted file at `path` already has.
+pub(crate) fn add_pictures(to: Format, path: &Path, pictures: &[Picture]) -> Result<()> {
+    let mut file = open(to, path)?;
+    let tag_type = file.primary_tag_type();
+    let mut tag = file.remove(tag_type).unwrap_or_else(|| Tag::new(tag_type));
+
+    for picture in pictures {
+        tag.push_picture(picture.clone());
+    }
+
+    file.clear();
+    file.insert_tag(tag);
+    save(&file, path)
+}
+
+fn open(format: Format, path: &Path) -> Result<TaggedFile> {
+    Probe::open(path)
+        .with_context(|| Message::OpeningAudio(path.to_owned()))?
+        .set_file_type(format_file_type(format))
+        .read()
+        .with_context(|| Message::OpeningAudio(path.to_owned()))
+}
+
+fn save(file: &TaggedFile, path: &Path) -> Result<()> {
+    let mut options = WriteOptions::default();
+    options.use_id3v23(true);
+    file.save_to_path(path, options)
+        .with_context(|| Message::SavingTags(path.to_owned()))
+}
+
+/// Copy `source` to a tag of type `to`, without the items which `to` has no key for.
+fn copy_tag(source: &Tag, to: TagType) -> Tag {
+    if source.tag_type() == to {
+        return source.clone();
+    }
+
+    let mut tag = Tag::new(to);
+
+    for item in source.items() {
+        let total_key = match item.key() {
+            ItemKey::TrackNumber => ItemKey::TrackTotal,
+            ItemKey::DiscNumber => ItemKey::DiscTotal,
+            // Not every type of tag has a year of its own.
+            ItemKey::Year => {
+                if !tag.push(item.clone()) && source.get(ItemKey::RecordingDate).is_none() {
+                    tag.push(TagItem::new(ItemKey::RecordingDate, item.value().clone()));
+                }
+
+                continue;
             }
-
-            // Fallback: copy items one by one, which will cause unsupported
-            // tags to be skipped.
-            let mut tag = Tag::new(tag_type);
-
-            for item in source_tag.items() {
-                tag.insert(item.clone());
+            _ => {
+                tag.push(item.clone());
+                continue;
             }
-
-            existing.insert_tag(tag);
         };
 
-        let mut options = WriteOptions::default();
-        options.use_id3v23(true);
-        existing
-            .save_to_path(path, options)
-            .with_context(|| Message::SavingTags(path.to_owned()))?;
-        Ok(())
+        // Numbers are only written to ID3v2 if they are nothing but a number.
+        let Some(text) = item.value().text() else {
+            continue;
+        };
+
+        let (number, total) = match text.split_once('/') {
+            Some((number, total)) => (number, Some(total)),
+            None => (text, None),
+        };
+
+        let mut push = |key, value: &str| {
+            tag.push(TagItem::new(key, ItemValue::Text(value.trim().to_owned())));
+        };
+
+        push(item.key(), number);
+
+        if let Some(total) = total
+            && source.get(total_key).is_none()
+        {
+            push(total_key, total);
+        }
     }
+
+    for picture in source.pictures() {
+        tag.push_picture(picture.clone());
+    }
+
+    tag
 }
 
 /// Pick the tag to copy to a converted file.
@@ -520,11 +588,12 @@ fn repr_tag_type(ty: TagType) -> &'static str {
 mod tests {
     use std::path::{Component, PathBuf};
 
-    use lofty::tag::{ItemKey, Tag, TagType};
+    use lofty::picture::{MimeType, Picture, PictureType};
+    use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
 
     use super::{
-        MAX_COMPONENT_LEN, Parts, by_preference, parse_pair, parse_year, push_sanitized, sanitize,
-        tag_to_copy,
+        MAX_COMPONENT_LEN, Parts, by_preference, copy_tag, parse_pair, parse_year, push_sanitized,
+        sanitize, tag_to_copy,
     };
 
     fn tag(ty: TagType, items: &[(ItemKey, &str)]) -> Tag {
@@ -709,6 +778,58 @@ mod tests {
 
         let tags = [tag(TagType::RiffInfo, title), Tag::new(TagType::Id3v2)];
         assert_eq!(copied(&tags), Some(TagType::RiffInfo));
+    }
+
+    #[test]
+    fn everything_in_a_tag_is_copied() {
+        let mut flac = tag(
+            TagType::VorbisComments,
+            &[
+                (ItemKey::TrackTitle, "Title"),
+                (ItemKey::TrackNumber, " 1/12"),
+                (ItemKey::DiscNumber, "1/3"),
+                (ItemKey::DiscTotal, "2"),
+                (ItemKey::Year, "2008"),
+            ],
+        );
+
+        for genre in ["Rock", "Pop"] {
+            flac.push(TagItem::new(
+                ItemKey::Genre,
+                ItemValue::Text(genre.to_owned()),
+            ));
+        }
+
+        for ty in [PictureType::CoverFront, PictureType::CoverBack] {
+            flac.push_picture(
+                Picture::unchecked(vec![1, 2, 3])
+                    .pic_type(ty)
+                    .mime_type(MimeType::Png)
+                    .build(),
+            );
+        }
+
+        for to in [TagType::Id3v2, TagType::VorbisComments] {
+            let copy = copy_tag(&flac, to);
+            assert_eq!(copy.tag_type(), to);
+            assert_eq!(copy.pictures(), flac.pictures());
+            assert_eq!(copy.get_string(ItemKey::TrackTitle), Some("Title"));
+
+            let genres = copy.get_strings(ItemKey::Genre).collect::<Vec<_>>();
+            assert_eq!(genres, ["Rock", "Pop"]);
+        }
+
+        let id3v2 = copy_tag(&flac, TagType::Id3v2);
+
+        for (key, value) in [
+            (ItemKey::TrackNumber, "1"),
+            (ItemKey::TrackTotal, "12"),
+            (ItemKey::DiscNumber, "1"),
+            (ItemKey::DiscTotal, "2"),
+            (ItemKey::RecordingDate, "2008"),
+        ] {
+            assert_eq!(id3v2.get_strings(key).collect::<Vec<_>>(), [value]);
+        }
     }
 
     #[test]

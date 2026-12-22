@@ -100,8 +100,8 @@ kind of tag of a format lacks, such as ID3v2 in `mp3` and `wav`, is taken from
 any other tags in the file, such as APE, ID3v1 or RIFF INFO. Use
 `--meta-dump` to print tags for processed files, or `--meta-dump-error` to print
 tags only for files with metadata errors. By default `ffmpeg` copies tags with
-`-map_metadata 0`; pass `--meta-internal` to write tags with the built-in
-`lofty` tagger instead.
+`-map_metadata`; pass `--meta-internal` to write tags with the built-in `lofty`
+tagger instead. Covers are kept in `mp3`, `flac` and `ogg` files either way.
 
 ## Custom conversion rules and bitrates
 

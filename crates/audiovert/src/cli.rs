@@ -17,7 +17,7 @@ use crate::condition::{Condition, FromCondition, ToCondition};
 use crate::config::{Config, Db, FileOps, Source, replace};
 use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
-use crate::meta::Meta;
+use crate::meta::{self, Meta};
 use crate::set_bit_rate::SetBitRate;
 use crate::shell::{self, FormatCommand};
 use crate::tasks::{Exists, Task, TaskKind, Tasks, TransferKind, Trash, Unsupported};
@@ -578,9 +578,49 @@ fn convert(
             })?,
             None => step.skip("no tags"),
         }
+    } else if to == Format::Ogg && !config.dry_run {
+        add_cover(scope, db, meta, task, to)?;
     }
 
     Ok(())
+}
+
+/// Copies the cover, which ffmpeg can only write to ogg as a video.
+fn add_cover(
+    scope: &Scope,
+    db: &Db,
+    meta: &HashMap<Source, Meta>,
+    task: &Task,
+    to: Format,
+) -> Result<()> {
+    let read;
+
+    let meta = match meta.get(&task.source) {
+        Some(meta) => meta,
+        None => match Meta::read(&task.source, db) {
+            Ok(meta) => {
+                read = meta;
+                &read
+            }
+            Err(e) => {
+                scope.warning(format_args!(
+                    "Cannot read the tags of {}, so a cover it might have is left out: {e:#}",
+                    db.describe(&task.source)?
+                ));
+                return Ok(());
+            }
+        },
+    };
+
+    let pictures = meta.pictures();
+
+    if pictures.is_empty() {
+        return Ok(());
+    }
+
+    scope
+        .step("adding cover")
+        .run(|_| meta::add_pictures(to, &task.part_path, pictures))
 }
 
 fn ffmpeg(
@@ -591,41 +631,19 @@ fn ffmpeg(
     part_path: &Path,
     to: Format,
 ) -> Result<()> {
-    let (input, archive) = match source {
-        Source::File { file } => (db.file(*file)?.as_os_str(), None),
-        Source::Archive { archive, path } => (OsStr::new("pipe:"), Some((*archive, path))),
-    };
-
-    let mut command = Command::new(&config.ffmpeg);
-    command.args(["-hide_banner", "-loglevel", "error"]);
-
-    // Archive sources are piped through stdin, which ffmpeg otherwise reads
-    // commands from.
-    if archive.is_none() {
-        command.arg("-nostdin");
-    }
-
-    command.args([OsStr::new("-i"), input]);
-
-    if !config.meta_internal {
-        command.args(["-map_metadata", "0"]);
-    }
-
-    to.bitrate(config, &mut command);
-    command.args(["-f", to.ffmpeg_format()]);
-    command.arg(part_path);
+    let mut command = ffmpeg_command(config, db, source, part_path, to)?;
 
     if config.dry_run {
         scope.output(format!("{}\n", FormatCommand(&command)));
         return Ok(());
     }
 
-    let contents = match archive {
-        Some((archive, path)) => Some(
-            db.archive_contents(archive, path)
+    let contents = match source {
+        Source::Archive { archive, path } => Some(
+            db.archive_contents(*archive, path)
                 .context(Message::ReadingSourceContents)?,
         ),
-        None => None,
+        Source::File { .. } => None,
     };
 
     let process = scope
@@ -647,6 +665,54 @@ fn ffmpeg(
     // succeeded.
     written.context(Message::WritingStdin)?;
     Ok(())
+}
+
+fn ffmpeg_command(
+    config: &Config,
+    db: &Db,
+    source: &Source,
+    part_path: &Path,
+    to: Format,
+) -> Result<Command> {
+    let from = db.ext(source)?.and_then(Format::from_ext);
+
+    let mut command = Command::new(&config.ffmpeg);
+    command.args(["-hide_banner", "-loglevel", "error"]);
+
+    // Archive sources are piped through stdin, which ffmpeg otherwise reads
+    // commands from.
+    match db.as_file(source)? {
+        Some(file) => command.args(["-nostdin", "-i"]).arg(file_url(file)),
+        None => command.args(["-i", "pipe:"]),
+    };
+
+    if !config.meta_internal {
+        // The tags of an ogg file are those of its audio stream.
+        let metadata = match from {
+            Some(Format::Ogg) => "0:s:a:0",
+            _ => "0",
+        };
+
+        command.args(["-map_metadata", metadata]);
+    }
+
+    // A cover would be encoded as a video track.
+    if to == Format::Ogg {
+        command.arg("-vn");
+    }
+
+    to.bitrate(config, &mut command);
+    command.args(["-f", to.ffmpeg_format()]);
+    command.arg(file_url(part_path));
+    Ok(command)
+}
+
+/// Keeps ffmpeg from taking the start of a path like `Disc: 1/a.flac` for a
+/// protocol.
+fn file_url(path: &Path) -> OsString {
+    let mut url = OsString::from("file:");
+    url.push(path);
+    url
 }
 
 /// How a command is run, see [`run_command`].
@@ -1023,22 +1089,25 @@ fn is_empty_dir(path: &Path, gone: &HashSet<PathBuf>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Output};
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::{env, fs, io, process};
 
+    use archive::Archive;
     use clap::Parser;
     use fanfare::Severity;
     use fanfare::testing::{Outcome, Recorder};
 
     use crate::bitrates::Bitrates;
     use crate::condition::{Condition, FromCondition, ToCondition};
-    use crate::config::{Config, FileOps, Source};
+    use crate::config::{Config, FileOps, Source, SourceArchive};
     use crate::format::Format;
+    use crate::shell::FormatCommand;
     use crate::tasks::{Exists, PathError, Task, TaskKind, Tasks, TransferKind, Unsupported};
 
-    use super::{Audiovert, report, run, task_name, write};
+    use super::{Audiovert, ffmpeg_command, report, run, task_name, write};
 
     fn config() -> Config {
         Config {
@@ -1167,6 +1236,81 @@ mod tests {
         assert_eq!(task_name(&config, path).to_string(), "out/Artist/a.mp3");
     }
 
+    const FORMATS: [Format; 5] = [
+        Format::Aac,
+        Format::Flac,
+        Format::Mp3,
+        Format::Ogg,
+        Format::Wav,
+    ];
+
+    #[test]
+    fn ffmpeg_arguments() {
+        for from in FORMATS {
+            for to in FORMATS {
+                for meta_internal in [false, true] {
+                    let config = Config {
+                        meta_internal,
+                        ..config()
+                    };
+
+                    let mut tasks = Tasks::new();
+                    let source = file(&mut tasks, &format!("Disc: 1/a.{from}"));
+                    let part = PathBuf::from(format!("Out: 1/a.{to}.part"));
+
+                    let command = ffmpeg_command(&config, &tasks.db, &source, &part, to).unwrap();
+
+                    let input = format!("file:Disc: 1/a.{from}");
+                    let output = format!("file:Out: 1/a.{to}.part");
+
+                    let mut expected = vec!["-hide_banner", "-loglevel", "error", "-nostdin"];
+                    expected.extend(["-i", &input]);
+
+                    if !meta_internal {
+                        let from_stream = from == Format::Ogg;
+                        let metadata = if from_stream { "0:s:a:0" } else { "0" };
+                        expected.extend(["-map_metadata", metadata]);
+                    }
+
+                    expected.extend(match to {
+                        Format::Aac => &["-ab", "192k", "-f", "adts"][..],
+                        Format::Flac => &["-f", "flac"],
+                        Format::Mp3 => &["-ab", "320k", "-f", "mp3"],
+                        Format::Ogg => &["-vn", "-ab", "192k", "-f", "ogg"],
+                        Format::Wav => &["-f", "wav"],
+                    });
+
+                    expected.push(&output);
+                    assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ffmpeg_arguments_of_archive() {
+        let mut tasks = Tasks::new();
+
+        let archive = tasks.db.push_archive(SourceArchive {
+            kind: Archive::Zip,
+            path: PathBuf::from("in/a.zip"),
+        });
+
+        let source = Source::Archive {
+            archive,
+            path: "a.ogg".into(),
+        };
+
+        let part = Path::new("out/what? *.mp3.part");
+        let command = ffmpeg_command(&config(), &tasks.db, &source, part, Format::Mp3).unwrap();
+
+        assert_eq!(
+            FormatCommand(&command).to_string(),
+            "ffmpeg -hide_banner -loglevel error -i pipe: -map_metadata 0:s:a:0 -ab 320k -f mp3 \
+             'file:out/what? *.mp3.part'"
+        );
+    }
+
     /// A directory with a source in `in`, and an existing destination in `out`.
     struct Dir {
         path: PathBuf,
@@ -1252,8 +1396,17 @@ mod tests {
             .unwrap()
     }
 
+    /// The path in an argument which has a `file:` prefix.
+    fn file_arg(arg: &OsStr) -> &Path {
+        Path::new(arg.to_str().unwrap().strip_prefix("file:").unwrap())
+    }
+
+    fn output_path(command: &Command) -> &Path {
+        file_arg(command.get_args().last().unwrap())
+    }
+
     fn write_output(command: &Command, status: ExitStatus) -> io::Result<(Output, io::Result<()>)> {
-        fs::write(command.get_args().last().unwrap(), "converted")?;
+        fs::write(output_path(command), "converted")?;
 
         let output = Output {
             status,
@@ -1280,8 +1433,7 @@ mod tests {
 
         let config = Config {
             run_command: |command, _| {
-                let part = Path::new(command.get_args().last().unwrap());
-                assert!(!part.exists());
+                assert!(!output_path(command).exists());
                 write_output(command, ExitStatus::default())
             },
             ..dir.config()
@@ -1740,7 +1892,7 @@ mod tests {
         let mut config = Config {
             run_command: |command, _| {
                 let mut args = command.get_args().skip_while(|arg| *arg != "-i");
-                assert!(Path::new(args.nth(1).unwrap()).exists());
+                assert!(file_arg(args.nth(1).unwrap()).exists());
                 write_output(command, ExitStatus::default())
             },
             r#move: true,
