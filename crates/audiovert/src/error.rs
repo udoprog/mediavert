@@ -56,8 +56,6 @@ pub(crate) enum Message {
     RenamingFile(PathBuf),
     #[message("Interrupted")]
     Interrupted,
-    #[message("Walking {0}")]
-    Walking(PathBuf),
     #[message("Canonicalizing {0}")]
     Canonicalizing(PathBuf),
     #[message("Making {0} absolute")]
@@ -106,7 +104,6 @@ pub(crate) enum Message {
 #[derive(Debug, because::Source)]
 enum Source {
     Io(io::Error),
-    Walk(ignore::Error),
     Archive(archive::Error),
     LoftyParse(lofty::error::FileParseError),
     LoftyEncode(lofty::error::FileEncodingError),

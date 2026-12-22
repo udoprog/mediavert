@@ -43,8 +43,9 @@
 //! Unless `--to <dir>` is specified, conversions happen in place inside the
 //! searched folder. Existing destination files are skipped unless `--force` is
 //! set, and two inputs that would write to the same destination path are caught
-//! as a collision error before work starts. Errors abort the run unless
-//! `--keep-going` is passed, and if any task fails the exit status is non-zero.
+//! as a collision error before work starts. Errors, such as a broken archive or a
+//! directory which can't be read, abort the run unless `--keep-going` is passed to
+//! skip them, and if any task fails the exit status is non-zero.
 //!
 //! Source files are never deleted. With `--trash-source`, sources are moved to
 //! the trash directory (`--trash`, defaulting to `~/trash`, or `~/Trash` if it

@@ -20,7 +20,7 @@ use crate::format::Format;
 use crate::meta::{self, Meta};
 use crate::set_bit_rate::SetBitRate;
 use crate::shell::{self, FormatCommand};
-use crate::tasks::{Exists, Task, TaskKind, Tasks, TransferKind, Trash, Unsupported};
+use crate::tasks::{Exists, Task, TaskKind, Tasks, TransferKind, Trash, Unreadable, Unsupported};
 
 const PART: &str = "part";
 
@@ -63,7 +63,9 @@ pub struct Audiovert {
     /// `--verbose`.
     #[arg(short = 'D', long)]
     dry_run: bool,
-    /// If set, continues processing files even if errors are encountered.
+    /// If set, continues processing files even if errors are encountered. A file
+    /// or archive which cannot be read or planned is skipped, and so is a
+    /// directory which cannot be read.
     #[arg(short = 'k', long)]
     keep_going: bool,
     /// Output base directory for converted files.
@@ -276,12 +278,16 @@ fn run(scope: &Scope, config: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Reports what scanning found, and returns how many sources could not be
-/// planned.
+/// Reports what scanning found, and returns how many sources could not be read
+/// or planned.
 fn report(scope: &Scope, config: &Config, tasks: &mut Tasks) -> Result<usize> {
     for Unsupported { source, ext } in tasks.unsupported.drain(..) {
         let diagnostic = Diagnostic::warning(format_args!("Unsupported extension `{ext}`"));
         scope.emit(diagnostic.file(tasks.db.describe(&source)?));
+    }
+
+    for Unreadable { path, message } in &tasks.unreadable {
+        scope.emit(Diagnostic::error(message).file(shell::path(path)));
     }
 
     for e in &tasks.errors {
@@ -340,7 +346,7 @@ fn report(scope: &Scope, config: &Config, tasks: &mut Tasks) -> Result<usize> {
     }
 
     scope.result(result);
-    Ok(tasks.errors.len())
+    Ok(tasks.errors.len().saturating_add(tasks.unreadable.len()))
 }
 
 /// Runs each task which is left to do as a task of its own, and returns how
@@ -2246,5 +2252,163 @@ mod tests {
         for ext in ["", "a/b", "a\\b"] {
             assert!(parse(ext).is_err(), "{ext:?}");
         }
+    }
+
+    /// Runs with everything in `in`, returning the error and the diagnostics.
+    fn run_diagnosed(config: &Config) -> (Option<String>, Vec<(Severity, String, String)>) {
+        let recorder = Recorder::new();
+        let result = run(&recorder, config);
+        let described = recorder.end();
+
+        let diagnostics = described
+            .diagnostics()
+            .iter()
+            .map(|d| {
+                let file = d.file().unwrap_or_default().to_owned();
+                (d.severity(), file, d.message().to_owned())
+            })
+            .collect();
+
+        (result.err().map(|e| e.to_string()), diagnostics)
+    }
+
+    /// Checks that `path` is an error, which only `--keep-going` skips.
+    fn assert_unreadable(dir: &Dir, path: &str, message: &str) {
+        let (error, diagnostics) = run_diagnosed(&dir.config());
+        assert_eq!(error.as_deref(), Some("Aborting due to 1 errors"));
+
+        let [(Severity::Error, file, actual)] = &diagnostics[..] else {
+            panic!("{diagnostics:?}");
+        };
+
+        assert_eq!(Path::new(file), dir.path(path));
+        assert!(actual.starts_with(message), "{actual}");
+        assert_eq!(dir.read("out/x.mp3"), "old");
+
+        let config = Config {
+            keep_going: true,
+            ..dir.config()
+        };
+
+        let (error, diagnostics) = run_diagnosed(&config);
+        assert_eq!(error, None);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(dir.read("out/x.mp3"), "new");
+    }
+
+    #[test]
+    fn broken_archive_is_an_error_for_that_archive() {
+        for name in ["in/a.zip", "in/a.7z", "in/a.rar"] {
+            let dir = Dir::new("in/x.mp3", "out/x.mp3");
+            fs::write(dir.path(name), "not an archive").unwrap();
+            assert_unreadable(&dir, name, "Cannot read archive: ");
+        }
+    }
+
+    /// A zip archive with an empty entry of each name.
+    fn zip(names: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut directory = Vec::new();
+
+        for name in names {
+            let offset = out.len() as u32;
+            let len = name.len() as u16;
+
+            out.extend(b"PK\x03\x04\x0a\0");
+            out.extend([0; 20]);
+            out.extend(len.to_le_bytes());
+            out.extend([0; 2]);
+            out.extend(name.as_bytes());
+
+            directory.extend(b"PK\x01\x02\x0a\0\x0a\0");
+            directory.extend([0; 20]);
+            directory.extend(len.to_le_bytes());
+            directory.extend([0; 12]);
+            directory.extend(offset.to_le_bytes());
+            directory.extend(name.as_bytes());
+        }
+
+        let offset = out.len() as u32;
+        let count = names.len() as u16;
+
+        out.extend(&directory);
+        out.extend(b"PK\x05\x06\0\0\0\0");
+        out.extend(count.to_le_bytes());
+        out.extend(count.to_le_bytes());
+        out.extend((directory.len() as u32).to_le_bytes());
+        out.extend(offset.to_le_bytes());
+        out.extend([0; 2]);
+        out
+    }
+
+    #[test]
+    fn unsafe_entry_names_are_warned_about() {
+        let dir = Dir::new("in/x.mp3", "out/x.mp3");
+        fs::write(dir.path("in/a.zip"), zip(&["../b.mp3", "c.mp3"])).unwrap();
+
+        let (error, diagnostics) = run_diagnosed(&dir.config());
+        assert_eq!(error, None);
+
+        let [(Severity::Warning, file, message)] = &diagnostics[..] else {
+            panic!("{diagnostics:?}");
+        };
+
+        assert_eq!(Path::new(file), dir.path("in/a.zip"));
+        assert_eq!(message, "Skipped unsafe entry name ../b.mp3");
+        assert_eq!(dir.list("out/a"), ["c.mp3"]);
+    }
+
+    #[test]
+    fn missing_path_is_an_error_for_that_path() {
+        let dir = Dir::new("in/x.mp3", "out/x.mp3");
+
+        let config = Config {
+            paths: vec![dir.path("missing"), dir.path("in")],
+            keep_going: true,
+            ..dir.config()
+        };
+
+        let (error, diagnostics) = run_diagnosed(&config);
+        assert_eq!(error, None);
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(Path::new(&diagnostics[0].1), dir.path("missing"));
+        assert_eq!(dir.read("out/x.mp3"), "new");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_is_an_error_for_that_directory() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = Dir::new("in/x.mp3", "out/x.mp3");
+        let locked = dir.path("in/locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Permissions don't apply to root.
+        if fs::read_dir(&locked).is_err() {
+            assert_unreadable(&dir, "in/locked", "Cannot read: Permission denied");
+        }
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_which_are_not_followed_are_warned_about() {
+        use std::os::unix::fs::symlink;
+
+        let dir = Dir::new("in/x.mp3", "out/x.mp3");
+        symlink(dir.path("out"), dir.path("in/dir")).unwrap();
+        symlink("missing.mp3", dir.path("in/dangling.mp3")).unwrap();
+
+        let (error, mut diagnostics) = run_diagnosed(&dir.config());
+        diagnostics.sort_by(|a, b| a.1.cmp(&b.1));
+
+        assert_eq!(error, None);
+        assert_eq!(diagnostics.len(), 2);
+        assert!(diagnostics.iter().all(|d| d.0 == Severity::Warning));
+        assert_eq!(Path::new(&diagnostics[0].1), dir.path("in/dangling.mp3"));
+        assert_eq!(Path::new(&diagnostics[1].1), dir.path("in/dir"));
     }
 }

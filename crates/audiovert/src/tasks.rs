@@ -2,7 +2,7 @@ use core::fmt;
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::{Db, FileId, Source};
 use crate::format::Format;
@@ -10,6 +10,7 @@ use crate::meta::Meta;
 
 pub(crate) struct Tasks {
     pub(crate) errors: Vec<PathError>,
+    pub(crate) unreadable: Vec<Unreadable>,
     /// Source files that must not be trashed or moved away.
     pub(crate) keep_files: HashSet<FileId>,
     pub(crate) tasks: Vec<Task>,
@@ -23,6 +24,7 @@ impl Tasks {
     pub(crate) fn new() -> Self {
         Self {
             errors: Vec::new(),
+            unreadable: Vec::new(),
             keep_files: HashSet::new(),
             tasks: Vec::new(),
             already_exists: Vec::new(),
@@ -91,6 +93,21 @@ impl PathError {
             message: message.to_string(),
             notes: Vec::new(),
             hint: None,
+        }
+    }
+}
+
+/// A directory, file or archive which its sources can't be read from.
+pub(crate) struct Unreadable {
+    pub(crate) path: PathBuf,
+    pub(crate) message: String,
+}
+
+impl Unreadable {
+    pub(crate) fn new(path: &Path, message: impl fmt::Display) -> Self {
+        Self {
+            path: path.to_owned(),
+            message: message.to_string(),
         }
     }
 }

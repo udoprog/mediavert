@@ -1,4 +1,5 @@
 use core::cell::RefCell;
+use core::error::Error as _;
 use core::fmt;
 
 use std::collections::hash_map::Entry;
@@ -9,7 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use archive::Archive;
-use fanfare::Scope;
+use fanfare::{Diagnostic, Scope};
 use relative_path::{Component, RelativePath, RelativePathBuf};
 
 use crate::bitrates::Bitrates;
@@ -19,7 +20,9 @@ use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
 use crate::meta;
 use crate::shell;
-use crate::tasks::{Exists, PathError, Task, TaskKind, Tasks, TransferKind, Unsupported};
+use crate::tasks::{
+    Exists, PathError, Task, TaskKind, Tasks, TransferKind, Unreadable, Unsupported,
+};
 
 /// Configuration for conversions.
 pub(crate) struct Config {
@@ -100,18 +103,53 @@ impl Config {
                 .build();
 
             for f in walk {
-                let entry = f.with_context(|| Message::Walking(walk_path.clone()))?;
+                let entry = match f {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        let (path, cause) = walk_error(&e);
+                        let path = path.unwrap_or(walk_path);
+                        let message = format_args!("Cannot read: {cause}");
+                        tasks.unreadable.push(Unreadable::new(path, message));
+                        continue;
+                    }
+                };
 
                 let walked = entry.path();
                 scope.activity(shell::path(walked));
 
-                if !walked.is_file() {
+                let is_link = entry.depth() > 0 && entry.path_is_symlink();
+
+                let metadata = match fs::metadata(walked) {
+                    Ok(metadata) => metadata,
+                    Err(e) if is_link => {
+                        let message = format_args!("Skipped, cannot follow the symlink: {e}");
+                        scope.emit(Diagnostic::warning(message).file(shell::path(walked)));
+                        continue;
+                    }
+                    Err(e) => {
+                        let message = format_args!("Cannot read: {e}");
+                        tasks.unreadable.push(Unreadable::new(walked, message));
+                        continue;
+                    }
+                };
+
+                if is_link && metadata.is_dir() {
+                    let diagnostic = Diagnostic::warning("Skipped, a symlink to a directory");
+                    scope.emit(diagnostic.file(shell::path(walked)));
+                }
+
+                if !metadata.is_file() {
                     continue;
                 }
 
-                let canonical = walked
-                    .canonicalize()
-                    .with_context(|| Message::Canonicalizing(walked.to_owned()))?;
+                let canonical = match walked.canonicalize() {
+                    Ok(canonical) => canonical,
+                    Err(e) => {
+                        let message = format_args!("Cannot read: {e}");
+                        tasks.unreadable.push(Unreadable::new(walked, message));
+                        continue;
+                    }
+                };
 
                 if !walked_files.insert(canonical.clone()) {
                     continue;
@@ -127,9 +165,7 @@ impl Config {
                         path: walked.to_owned(),
                     });
 
-                    // Entries that could escape the archive are skipped by
-                    // the archive crate.
-                    kind.enumerate(
+                    let result = kind.enumerate(
                         walked,
                         &mut |path, _| {
                             sources.push(Source::Archive {
@@ -139,9 +175,27 @@ impl Config {
 
                             Ok(())
                         },
-                        &mut |_| {},
-                    )
-                    .with_context(|| Message::ReadingArchive(walked.to_owned()))?;
+                        &mut |name| {
+                            let name = shell::escape_str(name);
+                            let message = format_args!("Skipped unsafe entry name {name}");
+                            scope.emit(Diagnostic::warning(message).file(shell::path(walked)));
+                        },
+                    );
+
+                    if let Err(e) = result {
+                        // Some entries might have been found before it failed.
+                        sources.clear();
+
+                        // The error itself repeats the path.
+                        let cause = match e.source() {
+                            Some(cause) => cause.to_string(),
+                            None => e.to_string(),
+                        };
+
+                        let message = format_args!("Cannot read archive: {cause}");
+                        tasks.unreadable.push(Unreadable::new(walked, message));
+                        continue;
+                    }
                 } else {
                     let file = tasks.db.push_file(walked.to_owned());
                     let source = Source::File { file };
@@ -373,6 +427,30 @@ impl Config {
 
         Ok(())
     }
+}
+
+/// The path which walking failed at, and the cause without that path.
+fn walk_error(e: &ignore::Error) -> (Option<&Path>, String) {
+    let mut e = e;
+    let mut at = None;
+
+    loop {
+        e = match e {
+            ignore::Error::WithPath { path, err } => {
+                at = Some(path.as_path());
+                err
+            }
+            ignore::Error::WithDepth { err, .. } => err,
+            _ => break,
+        };
+    }
+
+    let cause = match e.io_error().and_then(|e| e.source()) {
+        Some(cause) => cause.to_string(),
+        None => e.to_string(),
+    };
+
+    (at, cause)
 }
 
 /// Fail if `to` exists, unless `force` allows for replacing it.

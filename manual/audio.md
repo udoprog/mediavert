@@ -13,7 +13,8 @@ can organize the result by audio tags.
 
 Hidden files are skipped, `.gitignore` and `.ignore` files are not applied, and
 extensions (`flac`, `wav`, `mp3`, `ogg`, `aac`, plus `.zip`, `.rar`, and `.7z`
-archives) are matched case-insensitively.
+archives) are matched case-insensitively. Without a path, the current directory
+is scanned.
 
 ## Quick start
 
@@ -36,13 +37,17 @@ With the default rules:
   another filesystem, the source is removed once the copy is complete.
 * **Symlinks** to lossy files are followed, so the destination gets the file
   itself. `--move` then removes only the symlink, and leaves the file it points
-  at where it is.
+  at where it is. Symlinks to directories, and those which lead nowhere, are
+  skipped with a warning.
 * **Destination:** `--to <dir>` writes into a separate output directory.
   Without `--to`, conversions happen in place inside the searched folder.
 * **Safety checks:** existing destination files are skipped unless `--force` /
   `-f` is set. If two inputs would write to the same destination path,
   `mediavert audio` reports a collision error and aborts before starting work
   (unless `--keep-going` / `-k` is passed).
+* **Unreadable inputs:** a directory which can't be read, or a broken archive,
+  is reported as an error, which aborts the run before anything is written. Pass
+  `--keep-going` / `-k` to skip it and go on with the rest.
 
 Once the plan looks right, remove `--dry-run`:
 
@@ -69,7 +74,7 @@ input/
 ```
 
 Archive entries with unsafe paths (absolute paths, drive prefixes, or `..`
-traversal) are skipped.
+traversal) are skipped with a warning.
 
 ## Organizing by tags with `--meta`
 
