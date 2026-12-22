@@ -41,51 +41,16 @@ pub(crate) fn escape(s: &OsStr) -> Cow<'_, str> {
     escape_str(s)
 }
 
+/// Quotes `s` unless every character in it is known to mean itself to a shell.
 pub(crate) fn escape_str(s: &str) -> Cow<'_, str> {
-    let mut o = String::new();
+    let safe = |c: char| c.is_alphanumeric() || "-_./,:+@%=".contains(c);
 
-    let s = 'escape: {
-        for (n, c) in s.char_indices() {
-            if escape_in_bash(c).is_some() {
-                o.push_str(&s[..n]);
-                break 'escape &s[n..];
-            }
-        }
-
+    // zsh expands a word starting with `=` to the path of a command.
+    if !s.is_empty() && !s.starts_with('=') && s.chars().all(safe) {
         return Cow::Borrowed(s);
-    };
-
-    for c in s.chars() {
-        if let Some(s) = escape_in_bash(c) {
-            o.push_str(s);
-        } else {
-            o.push(c);
-        }
     }
 
-    Cow::Owned(o)
-}
-
-pub(crate) fn escape_in_bash(c: char) -> Option<&'static str> {
-    match c {
-        ' ' => Some("\\ "),
-        '"' => Some("\\\""),
-        '\'' => Some("\\'"),
-        '\\' => Some("\\\\"),
-        '$' => Some("\\$"),
-        '`' => Some("\\`"),
-        '&' => Some("\\&"),
-        '|' => Some("\\|"),
-        ';' => Some("\\;"),
-        '<' => Some("\\<"),
-        '>' => Some("\\>"),
-        '!' => Some("\\!"),
-        '(' => Some("\\("),
-        ')' => Some("\\)"),
-        '[' => Some("\\["),
-        ']' => Some("\\]"),
-        _ => None,
-    }
+    Cow::Owned(format!("'{}'", s.replace('\'', "'\\''")))
 }
 
 /// Formats a command as it would be typed into a shell.
@@ -100,5 +65,40 @@ impl fmt::Display for FormatCommand<'_> {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use super::{FormatCommand, escape_str};
+
+    #[test]
+    fn safe_words_are_left_as_they_are() {
+        for s in ["ffmpeg", "-b:a", "320k", "/music/Björk/01.mp3", "a=b"] {
+            assert_eq!(escape_str(s), s);
+        }
+    }
+
+    #[test]
+    fn everything_else_is_quoted() {
+        for c in " \t\n\"$`\\&|;<>!()[]*?#~{}^".chars() {
+            let s = format!("a{c}b");
+            assert_eq!(escape_str(&s), format!("'{s}'"), "{c:?}");
+        }
+
+        assert_eq!(escape_str(""), "''");
+        assert_eq!(escape_str("=ls"), "'=ls'");
+        assert_eq!(escape_str("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn commands_quote_each_word() {
+        let mut command = Command::new("ffmpeg");
+        command.args(["-i", "My Song?.flac", ""]);
+
+        let formatted = FormatCommand(&command).to_string();
+        assert_eq!(formatted, "ffmpeg -i 'My Song?.flac' ''");
     }
 }
