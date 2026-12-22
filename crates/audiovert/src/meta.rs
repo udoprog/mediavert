@@ -298,13 +298,13 @@ fn sanitize(s: &str) -> Cow<'_, str> {
     }
 
     if s.len() > MAX_COMPONENT_LEN {
-        let mut end = MAX_COMPONENT_LEN;
+        let mut short = s.into_owned();
 
-        while !s.is_char_boundary(end) {
-            end -= 1;
+        while short.len() > MAX_COMPONENT_LEN {
+            short.pop();
         }
 
-        s = Cow::Owned(s[..end].to_owned());
+        s = Cow::Owned(short);
     }
 
     let trimmed = s.trim_end();
@@ -323,27 +323,6 @@ fn sanitize(s: &str) -> Cow<'_, str> {
 }
 
 fn sanitize_chars(s: &str) -> Cow<'_, str> {
-    let mut out = String::new();
-
-    let rest = 'normalize: {
-        for (n, c) in s.char_indices() {
-            match c {
-                ':' => {
-                    out.push_str(&s[..n]);
-                    break 'normalize &s[n..];
-                }
-                c => {
-                    if map(c).is_some() {
-                        out.push_str(&s[..n]);
-                        break 'normalize &s[n..];
-                    }
-                }
-            }
-        }
-
-        return Cow::Borrowed(s);
-    };
-
     fn map(c: char) -> Option<&'static str> {
         match c {
             '\\' => Some("+"),
@@ -358,12 +337,21 @@ fn sanitize_chars(s: &str) -> Cow<'_, str> {
         }
     }
 
+    if !s.contains(|c| c == ':' || map(c).is_some()) {
+        return Cow::Borrowed(s);
+    }
+
+    let mut out = String::new();
+    // Whitespace is only collapsed from the first replaced character on.
+    let mut replaced = false;
     let mut last_whitespace = false;
-    let mut it = rest.chars();
+    let mut it = s.chars();
 
     while let Some(c) = it.next() {
         match c {
             ':' => {
+                replaced = true;
+
                 if it.clone().next().is_some_and(|c| c.is_whitespace()) {
                     out.push_str(" - ");
                     it.next();
@@ -373,6 +361,7 @@ fn sanitize_chars(s: &str) -> Cow<'_, str> {
             }
             c => {
                 if let Some(repl) = map(c) {
+                    replaced = true;
                     out.push_str(repl);
                     continue;
                 }
@@ -382,7 +371,7 @@ fn sanitize_chars(s: &str) -> Cow<'_, str> {
                 }
 
                 out.push(c);
-                last_whitespace = c.is_whitespace();
+                last_whitespace = replaced && c.is_whitespace();
             }
         }
     }
@@ -964,6 +953,7 @@ mod tests {
         assert_eq!(sanitize("Title: Subtitle"), "Title - Subtitle");
         assert_eq!(sanitize("a:b"), "a-b");
         assert_eq!(sanitize("What?  Why*"), "What Why-");
+        assert_eq!(sanitize("a  b ? c  é"), "a  b  c é");
     }
 
     #[test]

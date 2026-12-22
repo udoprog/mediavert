@@ -36,6 +36,8 @@ pub(crate) enum Message {
     TrashLink,
     #[message("Reserving a name in the trash, leaving source in place")]
     TrashReserve,
+    #[message("Finding a free name for {0} in the trash")]
+    NoTrashName(PathBuf),
     #[message("Renaming into the trash")]
     TrashRename,
     #[message("Removing source after linking it into the trash, leaving it in place")]

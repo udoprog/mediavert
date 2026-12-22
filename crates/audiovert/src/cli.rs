@@ -909,7 +909,7 @@ fn trash(scope: &Scope, config: &Config, tasks: &Tasks) -> Result<(usize, usize)
         }
 
         let mut index = 0;
-        let mut trash_path = free_trash_path(&config.trash, &name, &mut index, &taken);
+        let mut trash_path = free_trash_path(&config.trash, &name, &mut index, &taken)?;
 
         let result = group.task(shell::path(&path)).run(|scope| -> Result<()> {
             if !config.dry_run {
@@ -980,7 +980,7 @@ fn move_to_trash(
             return Err(e).context(message);
         }
 
-        *to = free_trash_path(trash, name, index, taken);
+        *to = free_trash_path(trash, name, index, taken)?;
     }
 
     if let Err(e) = (file_ops.remove_file)(from) {
@@ -1018,7 +1018,7 @@ fn free_trash_path(
     name: &OsStr,
     index: &mut u32,
     taken: &HashSet<PathBuf>,
-) -> PathBuf {
+) -> Result<PathBuf> {
     let name = Path::new(name);
 
     loop {
@@ -1036,10 +1036,12 @@ fn free_trash_path(
             trash.join(file_name)
         };
 
-        *index += 1;
+        *index = index
+            .checked_add(1)
+            .with_context(|| Message::NoTrashName(name.to_owned()))?;
 
         if !taken.contains(&candidate) && fs::symlink_metadata(&candidate).is_err() {
-            return candidate;
+            return Ok(candidate);
         }
     }
 }
