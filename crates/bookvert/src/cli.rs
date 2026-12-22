@@ -143,7 +143,7 @@ pub struct Bookvert {
     summary: Option<String>,
     /// The number of digits in the volume number to use. If set to 0, the width fits the largest volume number.
     #[arg(long, default_value_t = 3)]
-    volume_digits: usize,
+    volume_digits: u8,
     /// Directories and archives to convert. Symlinks to files are followed, but
     /// symlinks to directories are only if they are given here.
     #[arg(default_value = ".")]
@@ -1326,7 +1326,7 @@ fn group_books(
 /// The number of digits to write volume numbers with.
 fn volume_digits(opts: &Bookvert, volumes: &[Volume]) -> usize {
     if opts.volume_digits != 0 {
-        return opts.volume_digits;
+        return usize::from(opts.volume_digits);
     }
 
     let max = volumes.iter().map(|v| v.number).max().unwrap_or(0);
@@ -2093,6 +2093,18 @@ mod tests {
 
     fn opts(args: &[&str]) -> Bookvert {
         Bookvert::try_parse_from(["bookvert"].iter().chain(args)).unwrap()
+    }
+
+    #[test]
+    fn volume_digits_are_limited() {
+        let parse = |n| Bookvert::try_parse_from(["bookvert", "--volume-digits", n]);
+
+        for n in ["256", "70000", "-1"] {
+            assert!(parse(n).is_err(), "{n}");
+        }
+
+        let digits = super::volume_digits(&parse("255").ok().unwrap(), &[]);
+        assert_eq!(super::output_name("", 7, digits).len(), 256);
     }
 
     #[test]
