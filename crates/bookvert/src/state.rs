@@ -106,7 +106,10 @@ impl Book {
     /// Returns the total size of all pages in bytes.
     #[inline]
     pub fn bytes(&self) -> u64 {
-        self.pages.iter().map(|page| page.metadata.size).sum()
+        // An archive can claim any size for its entries.
+        self.pages
+            .iter()
+            .fold(0, |n, page| n.saturating_add(page.metadata.size))
     }
 
     /// Get the raw contents of a page.
@@ -135,5 +138,36 @@ impl Book {
                 .read(&self.source.path, r)
                 .with_context(|| Message::ReadingPages(self.source.path.clone())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use archive::Archive;
+    use relative_path::RelativePathBuf;
+
+    use super::{Book, BookSource, BookSourceType, Page, PageMetadata};
+
+    #[test]
+    fn claimed_sizes_do_not_overflow() {
+        let page = |size| Page {
+            path: RelativePathBuf::from("1.jpg"),
+            metadata: PageMetadata { size },
+            ext: "jpg",
+        };
+
+        let book = Book {
+            source: BookSource {
+                path: "in.zip".into(),
+                kind: BookSourceType::Archive(Archive::Zip),
+            },
+            label: "in".to_owned(),
+            name: String::new(),
+            pages: vec![page(u64::MAX), page(1)],
+            number: None,
+            numbers: Vec::new(),
+        };
+
+        assert_eq!(book.bytes(), u64::MAX);
     }
 }

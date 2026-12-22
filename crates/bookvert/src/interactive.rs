@@ -216,21 +216,23 @@ impl VolumesView {
 
         let area = frame.area();
 
-        let layout = Layout::vertical([
+        let [header_area, run_area, name_area, separator_area, list_area] = *Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
         ])
-        .split(area);
+        .split(area) else {
+            return;
+        };
 
-        frame.render_widget(Paragraph::new(header), layout[0]);
-        frame.render_widget(Paragraph::new(sub_header), layout[1]);
-        frame.render_widget(name_line, layout[2]);
-        frame.render_widget(separator, layout[3]);
-        frame.render_stateful_widget(list, layout[4], &mut self.list_state);
-        frame.render_stateful_widget(scrollbar, layout[4], &mut scrollbar_state);
+        frame.render_widget(Paragraph::new(header), header_area);
+        frame.render_widget(Paragraph::new(sub_header), run_area);
+        frame.render_widget(name_line, name_area);
+        frame.render_widget(separator, separator_area);
+        frame.render_stateful_widget(list, list_area, &mut self.list_state);
+        frame.render_stateful_widget(scrollbar, list_area, &mut scrollbar_state);
     }
 }
 
@@ -340,11 +342,15 @@ impl BooksView {
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
 
         let area = frame.area();
-        let layout = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area);
+        let [header_area, list_area] =
+            *Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).split(area)
+        else {
+            return;
+        };
 
-        frame.render_widget(line, layout[0]);
-        frame.render_stateful_widget(list, layout[1], &mut self.list_state);
-        frame.render_stateful_widget(scrollbar, layout[1], &mut scrollbar_state);
+        frame.render_widget(line, header_area);
+        frame.render_stateful_widget(list, list_area, &mut self.list_state);
+        frame.render_stateful_widget(scrollbar, list_area, &mut scrollbar_state);
     }
 }
 
@@ -490,27 +496,32 @@ impl NameView {
             .position(self.list_state.selected().unwrap_or_default());
 
         let area = frame.area();
-        let layout = Layout::vertical([
+        let [header_area, input_area, separator_area, list_area] = *Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
         ])
-        .split(area);
+        .split(area) else {
+            return;
+        };
 
-        frame.render_widget(header, layout[0]);
-        frame.render_widget(Paragraph::new(input_line), layout[1]);
-        frame.render_widget(separator, layout[2]);
+        frame.render_widget(header, header_area);
+        frame.render_widget(Paragraph::new(input_line), input_area);
+        frame.render_widget(separator, separator_area);
 
         let list = List::new(items);
-        frame.render_stateful_widget(list, layout[3], &mut self.list_state);
+        frame.render_stateful_widget(list, list_area, &mut self.list_state);
 
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight);
-        frame.render_stateful_widget(scrollbar, layout[3], &mut scrollbar_state);
+        frame.render_stateful_widget(scrollbar, list_area, &mut scrollbar_state);
 
         if editing {
-            let cursor_x = layout[1].x + 2 + self.input.visual_cursor() as u16;
-            let cursor_y = layout[1].y;
+            let cursor = u16::try_from(self.input.visual_cursor()).unwrap_or(u16::MAX);
+            let last_x = input_area.right().saturating_sub(1);
+            let cursor_x = input_area.x.saturating_add(2).saturating_add(cursor);
+            let cursor_x = cursor_x.min(last_x);
+            let cursor_y = input_area.y;
             frame.set_cursor_position((cursor_x, cursor_y));
         }
     }
@@ -557,13 +568,15 @@ impl ConfirmView {
         let missing = total_count.saturating_sub(picked_count);
 
         let area = frame.area();
-        let layout = Layout::vertical([
+        let [header_area, message_area, prompt_area, buttons_area] = *Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
         ])
-        .split(area);
+        .split(area) else {
+            return;
+        };
 
         let header = Line::from(vec![Span::styled("⚠ Warning", STYLES.warning_style())]);
 
@@ -583,10 +596,10 @@ impl ConfirmView {
             Span::styled("[Yes/y]", yes_style),
         ]);
 
-        frame.render_widget(header, layout[0]);
-        frame.render_widget(message, layout[1]);
-        frame.render_widget(prompt, layout[2]);
-        frame.render_widget(buttons, layout[3]);
+        frame.render_widget(header, header_area);
+        frame.render_widget(message, message_area);
+        frame.render_widget(prompt, prompt_area);
+        frame.render_widget(buttons, buttons_area);
     }
 }
 
@@ -749,7 +762,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use super::{App, BooksView, View, VolumesView, open_terminal};
+    use super::{App, BooksView, NameView, View, VolumesView, open_terminal};
     use crate::state::{Book, BookSource, BookSourceType, State, Volume};
 
     #[test]
@@ -792,6 +805,22 @@ mod tests {
             .draw(|frame| BooksView::new(0, 0).draw(&state, frame))
             .unwrap();
         assert!(terminal.backend().to_string().contains("Chapter 1 fix"));
+    }
+
+    #[test]
+    fn cursor_stays_in_view() {
+        let mut terminal = Terminal::new(TestBackend::new(20, 10)).unwrap();
+
+        for (len, x) in [(0, 2), (5, 7), (100, 19), (65536, 19)] {
+            let mut view = NameView::new(Some(&"x".repeat(len)));
+            view.editing = true;
+
+            terminal
+                .draw(|frame| view.draw(&State::default(), frame))
+                .unwrap();
+
+            assert_eq!(terminal.get_cursor_position().unwrap(), (x, 1).into());
+        }
     }
 
     const CONTINUE: ControlFlow<bool> = ControlFlow::Continue(());

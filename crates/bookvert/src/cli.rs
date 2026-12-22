@@ -446,10 +446,9 @@ impl Picker {
             return Err(Error::from(Message::EmptyPickPredicate));
         }
 
-        if p.starts_with('/') {
-            let end = regex_end(p).context(Message::MissingRegexEnd)?;
-            let re = &p[1..end];
-            let rest = p[end + 1..].trim();
+        if let Some(p) = p.strip_prefix('/') {
+            let (re, rest) = split_regex(p).context(Message::MissingRegexEnd)?;
+            let rest = rest.trim();
 
             if rest.is_empty() {
                 let re = Regex::new(re).with_context(|| Message::ParsingRegex(re.to_owned()))?;
@@ -473,18 +472,20 @@ impl Picker {
         // The separator is the first '=' that follows a book number or range,
         // skipping the '=' of an inclusive range like '..=5'.
         for (i, _) in p.match_indices('=') {
-            let from = &p[..i];
+            let Some((from, to)) = p.split_at_checked(i) else {
+                continue;
+            };
 
-            if from.ends_with("..")
-                && p[i + 1..]
-                    .trim_start()
-                    .starts_with(|c: char| c.is_ascii_digit())
-            {
+            let Some(to) = to.strip_prefix('=') else {
+                continue;
+            };
+
+            if from.ends_with("..") && to.trim_start().starts_with(|c: char| c.is_ascii_digit()) {
                 continue;
             }
 
             if let Ok(Some(from)) = Pat::parse_range(from) {
-                let to = p[i + 1..].trim().parse()?;
+                let to = to.trim().parse()?;
                 self.matches.push(Match { from, to });
                 return Ok(());
             }
@@ -529,58 +530,47 @@ fn parse_number(s: &str) -> Result<u32> {
         .with_context(|| Message::ParsingNumber(s.to_owned()))
 }
 
-/// Returns the index of the '/' closing a regex that starts at the beginning
-/// of `s`, skipping escaped characters.
-fn regex_end(s: &str) -> Option<usize> {
-    let mut it = s.char_indices().skip(1);
+/// Splits `s`, which follows the '/' opening a regex, at the '/' closing it,
+/// skipping escaped characters.
+fn split_regex(s: &str) -> Option<(&str, &str)> {
+    let mut escaped = false;
 
-    while let Some((i, c)) = it.next() {
-        match c {
-            '\\' => {
-                it.next();
-            }
-            '/' => return Some(i),
-            _ => {}
-        }
-    }
-
-    None
+    s.split_once(|c| {
+        let is_end = c == '/' && !escaped;
+        escaped = c == '\\' && !escaped;
+        is_end
+    })
 }
 
 /// Splits pick predicates on commas, except for commas inside of a `/regex/`
 /// which starts a predicate or follows its '='.
 fn split_predicates(input: &str) -> Result<Vec<&str>> {
-    let mut out = Vec::new();
-    let mut start = 0;
     let mut regex_may_open = true;
-    let mut i = 0;
+    let mut in_regex = false;
+    let mut escaped = false;
 
-    while let Some(c) = input[i..].chars().next() {
-        match c {
-            '/' if regex_may_open => {
-                let end = regex_end(&input[i..]).context(Message::MissingRegexEnd)?;
-                i += end + 1;
-                regex_may_open = false;
-                continue;
+    let out = input
+        .split(|c: char| {
+            if in_regex {
+                in_regex = c != '/' || escaped;
+                escaped = c == '\\' && !escaped;
+                return false;
             }
-            ',' => {
-                out.push(&input[start..i]);
-                start = i + 1;
-                regex_may_open = true;
-            }
-            '=' => {
-                regex_may_open = true;
-            }
-            c if c.is_whitespace() => {}
-            _ => {
-                regex_may_open = false;
-            }
-        }
 
-        i += c.len_utf8();
+            in_regex = c == '/' && regex_may_open;
+
+            if !c.is_whitespace() {
+                regex_may_open = matches!(c, ',' | '=');
+            }
+
+            c == ','
+        })
+        .collect();
+
+    if in_regex {
+        return Err(Error::from(Message::MissingRegexEnd));
     }
 
-    out.push(&input[start..]);
     Ok(out)
 }
 
@@ -1242,7 +1232,7 @@ fn group_books(
             scope.emit(diagnostic.file(&location));
         }
 
-        if let (Some(number), [_, _, ..]) = (book.number, &book.numbers[..]) {
+        if let (Some(number), [_, _, ..]) = (book.number, book.numbers.as_slice()) {
             let numbers = book
                 .numbers
                 .iter()
@@ -1329,8 +1319,12 @@ fn volume_digits(opts: &Bookvert, volumes: &[Volume]) -> usize {
         return usize::from(opts.volume_digits);
     }
 
-    let max = volumes.iter().map(|v| v.number).max().unwrap_or(0);
-    max.checked_ilog10()
+    count_digits(volumes.iter().map(|v| v.number).max().unwrap_or(0) as usize)
+}
+
+/// The number of digits `n` is written with.
+fn count_digits(n: usize) -> usize {
+    n.checked_ilog10()
         .map_or(1, |n| (n as usize).saturating_add(1))
 }
 
@@ -1744,7 +1738,7 @@ where
         .collect::<BTreeMap<_, _>>();
 
     // Get the number of page digits needed to fit all pages.
-    let page_digits = book.pages.len().max(1).ilog10() as usize + 1;
+    let page_digits = count_digits(book.pages.len());
 
     let mut err = None::<ZipError>;
     let mut contents = Vec::new();
@@ -1796,7 +1790,10 @@ struct CountingSink {
 
 impl Write for CountingSink {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.pos += buf.len() as u64;
+        self.pos = self
+            .pos
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::FileTooLarge))?;
         self.len = self.len.max(self.pos);
         Ok(buf.len())
     }
@@ -1880,8 +1877,12 @@ fn volume_number(input: &str) -> (Option<u32>, Vec<u32>) {
     let mut after_keyword = false;
     let mut rest = input;
 
-    while let Some(n) = rest.find(|c: char| c.is_alphanumeric() || c == '#') {
-        rest = &rest[n..];
+    loop {
+        rest = rest.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '#');
+
+        if rest.is_empty() {
+            break;
+        }
 
         if let Some(r) = rest.strip_prefix('#') {
             rest = r;
@@ -1889,12 +1890,9 @@ fn volume_number(input: &str) -> (Option<u32>, Vec<u32>) {
             continue;
         }
 
-        let end = rest
-            .find(|c: char| !c.is_alphanumeric())
-            .unwrap_or(rest.len());
-
-        let token;
-        (token, rest) = rest.split_at(end);
+        let after = rest.trim_start_matches(char::is_alphanumeric);
+        let token = rest.strip_suffix(after).unwrap_or(rest);
+        rest = after;
 
         let prefix = token.trim_end_matches(|c: char| c.is_numeric());
         let is_keyword = |word: &str| VOLUME_KEYWORDS.iter().any(|k| word.eq_ignore_ascii_case(k));
@@ -1985,32 +1983,18 @@ fn title(name: &str, number: u32) -> String {
 
 /// Terminal escape.
 fn escape(input: &str) -> Cow<'_, str> {
-    let mut escaped = String::new();
+    if !input.contains(|c: char| matches!(c, '"' | '\\') || c.is_whitespace()) {
+        return Cow::Borrowed(input);
+    }
 
-    let n = 'escape: {
-        // If we encounter a character that has to be escaped, copy it to the
-        // escaped string and switch to escaped processing.
-        for (n, c) in input.char_indices() {
-            if !matches!(c, '"' | '\\') && !c.is_whitespace() {
-                continue;
-            }
+    let mut escaped = String::from('"');
 
-            escaped.push('"');
-            escaped.push_str(&input[..n]);
-            break 'escape n;
+    for c in input.chars() {
+        if matches!(c, '"' | '\\') {
+            escaped.push('\\');
         }
 
-        return Cow::Borrowed(input);
-    };
-
-    for c in input[n..].chars() {
-        let mut dst = [0u8; 4];
-
-        escaped.push_str(match c {
-            '"' => "\\\"",
-            '\\' => "\\\\",
-            c => c.encode_utf8(&mut dst),
-        });
+        escaped.push(c);
     }
 
     escaped.push('"');
@@ -2019,23 +2003,13 @@ fn escape(input: &str) -> Cow<'_, str> {
 
 /// Escapes special XML characters.
 fn xml_escape(input: &str) -> Cow<'_, str> {
+    if !input.contains(['&', '<', '>', '"', '\'']) {
+        return Cow::Borrowed(input);
+    }
+
     let mut escaped = String::new();
 
-    let n = 'escape: {
-        for (n, c) in input.char_indices() {
-            if !matches!(c, '&' | '<' | '>' | '"' | '\'') {
-                continue;
-            }
-
-            break 'escape n;
-        }
-
-        return Cow::Borrowed(input);
-    };
-
-    escaped.push_str(&input[..n]);
-
-    for c in input[n..].chars() {
+    for c in input.chars() {
         match c {
             '&' => escaped.push_str("&amp;"),
             '<' => escaped.push_str("&lt;"),
@@ -2093,6 +2067,37 @@ mod tests {
 
     fn opts(args: &[&str]) -> Bookvert {
         Bookvert::try_parse_from(["bookvert"].iter().chain(args)).unwrap()
+    }
+
+    #[test]
+    fn predicates_are_split_outside_of_regexes() {
+        let split = |s| super::split_predicates(s).ok();
+
+        assert_eq!(split(""), Some(vec![""]));
+        assert_eq!(split("1=first,,é"), Some(vec!["1=first", "", "é"]));
+        assert_eq!(
+            split(r"/a,\/é,/=1, /b,/"),
+            Some(vec![r"/a,\/é,/=1", " /b,/"])
+        );
+        assert_eq!(split(r"1=/a,\\/,2"), Some(vec![r"1=/a,\\/", "2"]));
+        assert_eq!(split("a/b,c/"), Some(vec!["a/b", "c/"]));
+        assert_eq!(split(r"/a\/"), None);
+        assert_eq!(split("/a,b"), None);
+    }
+
+    #[test]
+    fn regexes_end_at_an_unescaped_slash() {
+        assert_eq!(super::split_regex("é/=1/"), Some(("é", "=1/")));
+        assert_eq!(super::split_regex(r"a\/b\\/"), Some((r"a\/b\\", "")));
+        assert_eq!(super::split_regex(r"a\/"), None);
+    }
+
+    #[test]
+    fn special_characters_are_escaped() {
+        assert_eq!(super::escape("é"), "é");
+        assert_eq!(super::escape(r#"é "a\b""#), r#""é \"a\\b\"""#);
+        assert_eq!(super::xml_escape("é"), "é");
+        assert_eq!(super::xml_escape("é<&>\"'"), "é&lt;&amp;&gt;&quot;&apos;");
     }
 
     #[test]
