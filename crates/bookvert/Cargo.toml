@@ -16,10 +16,10 @@ clap.workspace = true
 ignore.workspace = true
 archive.workspace = true
 language-tags = "0.3.2"
-ratatui = { version = "0.30.0", default-features = false, features = ["crossterm"] }
-tui-input = "0.15.0"
-regex = "1.12.2"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+tui-input = "0.15.6"
+regex = "1.13.2"
 zip.workspace = true
 relative-path.workspace = true
-because = "0.2.2"
+because = "0.2.3"
 fanfare = { version = "0.3.3", default-features = false, features = ["clap"] }
