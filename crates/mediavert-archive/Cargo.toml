@@ -11,6 +11,9 @@ license = "MIT OR Apache-2.0"
 keywords = ["7z", "archive", "rar", "zip"]
 categories = ["compression"]
 
+[lints]
+workspace = true
+
 [dependencies]
 unrar = "0.5.8"
 zip.workspace = true

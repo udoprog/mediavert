@@ -11,6 +11,9 @@ license = "MIT OR Apache-2.0"
 keywords = ["cbz", "cli", "tui"]
 categories = ["command-line-utilities"]
 
+[lints]
+workspace = true
+
 [dependencies]
 bookvert = { path = "../bookvert", version = "0.0.16" }
 audiovert = { path = "../audiovert", version = "0.0.16" }

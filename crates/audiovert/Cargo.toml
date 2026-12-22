@@ -11,6 +11,9 @@ license = "MIT OR Apache-2.0"
 keywords = ["audio", "cli", "mp3", "music"]
 categories = ["command-line-utilities"]
 
+[lints]
+workspace = true
+
 [dependencies]
 archive.workspace = true
 clap.workspace = true

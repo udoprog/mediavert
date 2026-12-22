@@ -110,6 +110,9 @@
 //!
 //! [manual]: https://udoprog.github.io/mediavert/#/manual/audio
 
+// `clippy.toml` can exempt tests from the other lints, but not from these.
+#![cfg_attr(test, allow(clippy::arithmetic_side_effects, clippy::string_slice))]
+
 mod bitrates;
 pub mod cli;
 mod condition;

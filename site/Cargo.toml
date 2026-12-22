@@ -3,6 +3,9 @@ name = "mediavert-site"
 edition = "2024"
 publish = false
 
+[lints]
+workspace = true
+
 [dependencies]
 sockel = { version = "0.26.1", default-features = false, features = ["button", "layout", "tabs", "head", "code-snippet", "card-grid", "manual", "brand-logo"] }
 trug-manual = { version = "0.4.2", default-features = false, features = ["sockel-core026"] }

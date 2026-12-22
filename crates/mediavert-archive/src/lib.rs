@@ -6,6 +6,9 @@
 //! In-memory reading of `.zip`, `.rar` and `.7z` archives, used by
 //! [bookvert](https://docs.rs/bookvert) and [audiovert](https://docs.rs/audiovert).
 
+// `clippy.toml` can exempt tests from the other lints, but not from these.
+#![cfg_attr(test, allow(clippy::arithmetic_side_effects, clippy::string_slice))]
+
 mod _7z;
 mod entry;
 mod error;

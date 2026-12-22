@@ -114,6 +114,9 @@
 //! [examples]: https://github.com/udoprog/mediavert/tree/main/examples
 //! [manual]: https://udoprog.github.io/mediavert/#/manual/books
 
+// `clippy.toml` can exempt tests from the other lints, but not from these.
+#![cfg_attr(test, allow(clippy::arithmetic_side_effects, clippy::string_slice))]
+
 mod interactive;
 use self::interactive::App;
 

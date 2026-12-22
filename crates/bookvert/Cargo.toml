@@ -11,6 +11,9 @@ license = "MIT OR Apache-2.0"
 keywords = ["cbz", "cli", "comic", "tui"]
 categories = ["command-line-utilities"]
 
+[lints]
+workspace = true
+
 [dependencies]
 clap.workspace = true
 ignore.workspace = true
