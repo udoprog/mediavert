@@ -386,7 +386,7 @@ fn check_replace(to: &Path, force: bool) -> Result<()> {
 
 /// Test if a failure to hard link might be since the filesystem has no hard
 /// links, or since they can't be made to this file or to that filesystem.
-fn is_link_unsupported(e: &io::Error) -> bool {
+pub(crate) fn is_link_unsupported(e: &io::Error) -> bool {
     // Linux gives `EPERM` for a filesystem without hard links, and other unixes
     // `ENOTSUP`. Windows gives `ERROR_INVALID_FUNCTION` or
     // `ERROR_NOT_SUPPORTED`, which have no kind of their own.

@@ -14,7 +14,7 @@ use fanfare::{Data, Diagnostic, Exit, List, Scope, Text};
 
 use crate::bitrates::Bitrates;
 use crate::condition::{Condition, FromCondition, ToCondition};
-use crate::config::{Config, Db, FileOps, Source, replace};
+use crate::config::{Config, Db, FileOps, Source, is_link_unsupported, replace};
 use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
 use crate::meta::{self, Meta};
@@ -900,6 +900,7 @@ fn trash(scope: &Scope, config: &Config, tasks: &Tasks) -> Result<(usize, usize)
         let result = group.task(shell::path(&path)).run(|scope| -> Result<()> {
             if !config.dry_run {
                 move_to_trash(
+                    &config.file_ops,
                     &path,
                     &config.trash,
                     &name,
@@ -936,7 +937,11 @@ fn plural(count: usize, word: &str) -> String {
 
 /// Moves `from` into the trash without ever replacing an existing file, by
 /// hard-linking it to the first free name and then removing the source.
+///
+/// Where there are no hard links, the name is reserved with an empty file which
+/// the source is then renamed over.
 fn move_to_trash(
+    file_ops: &FileOps,
     from: &Path,
     trash: &Path,
     name: &OsStr,
@@ -945,24 +950,51 @@ fn move_to_trash(
     to: &mut PathBuf,
 ) -> Result<()> {
     loop {
-        match fs::hard_link(from, &*to) {
+        let (e, message) = match (file_ops.hard_link)(from, to) {
             Ok(()) => break,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                *to = free_trash_path(trash, name, index, taken);
-            }
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
                 return Err(e).context(Message::TrashCrossesDevices);
             }
-            Err(e) => return Err(e).context(Message::TrashLink),
+            Err(e) if is_link_unsupported(&e) => match fs::File::create_new(&*to) {
+                Ok(_) => return rename_to_trash(file_ops, from, to),
+                Err(e) => (e, Message::TrashReserve),
+            },
+            Err(e) => (e, Message::TrashLink),
+        };
+
+        if e.kind() != io::ErrorKind::AlreadyExists {
+            return Err(e).context(message);
         }
+
+        *to = free_trash_path(trash, name, index, taken);
     }
 
-    if let Err(e) = fs::remove_file(from) {
+    if let Err(e) = (file_ops.remove_file)(from) {
         let _ = fs::remove_file(&*to);
         return Err(e).context(Message::TrashRemoveSource);
     }
 
     Ok(())
+}
+
+/// Renames `from` over the empty file at `to`, which is removed if that fails.
+fn rename_to_trash(file_ops: &FileOps, from: &Path, to: &Path) -> Result<()> {
+    let Err(e) = (file_ops.rename)(from, to) else {
+        return Ok(());
+    };
+
+    // A network filesystem can report a rename which was done as failed, and
+    // then this is the source.
+    if fs::symlink_metadata(from).is_ok() {
+        let _ = fs::remove_file(to);
+    }
+
+    let message = match e.kind() {
+        io::ErrorKind::CrossesDevices => Message::TrashCrossesDevices,
+        _ => Message::TrashRename,
+    };
+
+    Err(e).context(message)
 }
 
 /// Returns the first `name`, `stem (N).ext`, ... in `trash` starting from
@@ -2003,6 +2035,127 @@ mod tests {
                 assert_eq!(dir.list("trash"), ["x.flac"]);
             }
         }
+    }
+
+    type LinkOrRename = fn(&Path, &Path) -> io::Result<()>;
+
+    fn unsupported(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    fn denied(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+
+    fn crosses(_: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::CrossesDevices))
+    }
+
+    /// Converts `in/x.flac` and trashes it, and returns the error if any.
+    fn convert_and_trash(dir: &Dir, file_ops: FileOps) -> Option<String> {
+        fs::create_dir(dir.path("trash")).unwrap();
+        fs::write(dir.path("trash/x.flac"), "trashed").unwrap();
+
+        let config = Config {
+            run_command: |command, _| write_output(command, ExitStatus::default()),
+            file_ops,
+            trash_source: true,
+            trash: dir.path("trash"),
+            ..dir.config()
+        };
+
+        let result = Recorder::new()
+            .step("running")
+            .run(|scope| run(scope, &config));
+
+        assert_eq!(dir.read("out/x.mp3"), "converted");
+        assert_eq!(dir.read("trash/x.flac"), "trashed");
+        result.err().map(|e| e.to_string())
+    }
+
+    #[test]
+    fn source_is_trashed_without_hard_links() {
+        for hard_link in [unsupported as LinkOrRename, denied] {
+            let dir = Dir::new("in/x.flac", "out/y.mp3");
+
+            let file_ops = FileOps {
+                hard_link,
+                ..FileOps::default()
+            };
+
+            assert_eq!(convert_and_trash(&dir, file_ops), None);
+            assert!(dir.list("in").is_empty());
+            assert_eq!(dir.list("trash"), ["x (1).flac", "x.flac"]);
+            assert_eq!(dir.read("trash/x (1).flac"), "new");
+        }
+    }
+
+    #[test]
+    fn name_taken_in_the_trash_is_not_replaced() {
+        let dir = Dir::new("in/x.flac", "out/y.mp3");
+
+        let file_ops = FileOps {
+            // Something else takes the name which was free just before.
+            hard_link: |from, to| {
+                if to.ends_with("x (1).flac") {
+                    fs::write(to, "other")?;
+                }
+
+                unsupported(from, to)
+            },
+            ..FileOps::default()
+        };
+
+        assert_eq!(convert_and_trash(&dir, file_ops), None);
+        assert!(dir.list("in").is_empty());
+        assert_eq!(dir.list("trash"), ["x (1).flac", "x (2).flac", "x.flac"]);
+        assert_eq!(dir.read("trash/x (1).flac"), "other");
+        assert_eq!(dir.read("trash/x (2).flac"), "new");
+    }
+
+    #[test]
+    fn source_which_cannot_be_trashed_is_kept() {
+        let cases: [(LinkOrRename, LinkOrRename); 3] = [
+            (unsupported, denied),
+            (unsupported, crosses),
+            // This is not worked around by renaming.
+            (crosses, FileOps::default().rename),
+        ];
+
+        for (hard_link, rename) in cases {
+            let dir = Dir::new("in/x.flac", "out/y.mp3");
+
+            let file_ops = FileOps {
+                hard_link,
+                rename,
+                ..FileOps::default()
+            };
+
+            assert_eq!(
+                convert_and_trash(&dir, file_ops).as_deref(),
+                Some("1 of 1 files could not be trashed")
+            );
+
+            assert_eq!(dir.read("in/x.flac"), "new");
+            assert_eq!(dir.list("trash"), ["x.flac"]);
+        }
+    }
+
+    #[test]
+    fn source_is_kept_in_the_trash_if_its_rename_is_reported_as_failed() {
+        let dir = Dir::new("in/x.flac", "out/y.mp3");
+
+        let file_ops = FileOps {
+            hard_link: unsupported,
+            rename: |from, to| {
+                fs::rename(from, to)?;
+                Err(io::Error::other("lost the reply"))
+            },
+            ..FileOps::default()
+        };
+
+        assert!(convert_and_trash(&dir, file_ops).is_some());
+        assert_eq!(dir.read("trash/x (1).flac"), "new");
     }
 
     #[test]

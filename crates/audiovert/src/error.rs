@@ -34,6 +34,10 @@ pub(crate) enum Message {
     TrashCrossesDevices,
     #[message("Linking into the trash, leaving source in place")]
     TrashLink,
+    #[message("Reserving a name in the trash, leaving source in place")]
+    TrashReserve,
+    #[message("Renaming into the trash")]
+    TrashRename,
     #[message("Removing source after linking it into the trash, leaving it in place")]
     TrashRemoveSource,
     #[message("Reading the source")]
