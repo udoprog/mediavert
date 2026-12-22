@@ -31,9 +31,9 @@ With the default rules:
 * **Lossy** files (`mp3`, `ogg`, `aac`) are hard-linked into the destination
   directory so they do not duplicate disk space (files read from archives are
   copied, and `--move` moves regular files instead of linking). If the
-  destination is on another filesystem, such as a USB stick or a NAS, they are
-  copied instead, and with `--move` the source is removed once the copy is
-  complete.
+  destination is on another filesystem, such as a USB stick or a NAS, or on one
+  without hard links, such as exFAT, they are copied instead. With `--move` to
+  another filesystem, the source is removed once the copy is complete.
 * **Symlinks** to lossy files are followed, so the destination gets the file
   itself. `--move` then removes only the symlink, and leaves the file it points
   at where it is.
@@ -49,6 +49,10 @@ Once the plan looks right, remove `--dry-run`:
 ```sh
 mediavert audio --to sorted unsorted
 ```
+
+A file which is both moved and converted, as with `--move -c same -c flac=mp3`,
+is moved last. If the conversion fails it stays where it is, so that running the
+same command again can finish the job.
 
 ## Reading archives in memory
 

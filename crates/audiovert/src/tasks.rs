@@ -10,7 +10,7 @@ use crate::meta::Meta;
 
 pub(crate) struct Tasks {
     pub(crate) errors: Vec<PathError>,
-    /// Source files that must not be trashed.
+    /// Source files that must not be trashed or moved away.
     pub(crate) keep_files: HashSet<FileId>,
     pub(crate) tasks: Vec<Task>,
     pub(crate) already_exists: Vec<Exists>,
@@ -63,6 +63,17 @@ pub(crate) enum TaskKind {
         /// The kind of the transfer.
         kind: TransferKind,
     },
+}
+
+impl TaskKind {
+    pub(crate) fn is_move(&self) -> bool {
+        matches!(
+            self,
+            TaskKind::Transfer {
+                kind: TransferKind::Move
+            }
+        )
+    }
 }
 
 /// A problem with a source which keeps it from being planned.

@@ -209,6 +209,10 @@ impl Config {
                         None
                     };
 
+                    // Moving the source takes it away from every other task
+                    // reading it, so that comes last.
+                    let mut move_task = None;
+
                     for &to in &to_formats {
                         let mut pre_remove = Vec::new();
 
@@ -342,7 +346,9 @@ impl Config {
                             TaskKind::Convert { to }
                         };
 
-                        tasks.tasks.push(Task {
+                        let is_move = kind.is_move();
+
+                        let task = Task {
                             kind,
                             source: source.clone(),
                             to_path,
@@ -351,8 +357,16 @@ impl Config {
                             exists,
                             completed: exists && pre_remove.is_empty(),
                             pre_remove,
-                        });
+                        };
+
+                        if is_move {
+                            move_task = Some(task);
+                        } else {
+                            tasks.tasks.push(task);
+                        }
                     }
+
+                    tasks.tasks.extend(move_task);
                 }
             }
         }
@@ -370,7 +384,21 @@ fn check_replace(to: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Copy a file to another filesystem.
+/// Test if a failure to hard link might be since the filesystem has no hard
+/// links, or since they can't be made to this file or to that filesystem.
+fn is_link_unsupported(e: &io::Error) -> bool {
+    // Linux gives `EPERM` for a filesystem without hard links, and other unixes
+    // `ENOTSUP`. Windows gives `ERROR_INVALID_FUNCTION` or
+    // `ERROR_NOT_SUPPORTED`, which have no kind of their own.
+    matches!(
+        e.kind(),
+        io::ErrorKind::CrossesDevices
+            | io::ErrorKind::Unsupported
+            | io::ErrorKind::PermissionDenied
+    ) || (cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50)))
+}
+
+/// Copy a file which can't be linked or renamed.
 ///
 /// This is synced, since the source might be removed next, and since a network
 /// filesystem might not report a failed write before that.
@@ -752,8 +780,22 @@ impl Db {
         }
     }
 
+    /// Test if `to` is the source itself, or the file it points at if it is a
+    /// symlink.
+    pub(crate) fn is_own_destination(&self, source: &Source, to: &Path) -> Result<bool> {
+        let Some(file) = self.as_file(source)? else {
+            return Ok(false);
+        };
+
+        Ok(is_same_entry(file, to)
+            || file
+                .canonicalize()
+                .is_ok_and(|file| is_same_entry(&file, to)))
+    }
+
     /// Hard link the source to `to`, which must not exist, or copy it there if
-    /// that is on another filesystem. Returns which of the two it was.
+    /// that is on another filesystem or on one without hard links. Returns which
+    /// of the two it was.
     ///
     /// If the source is a symlink, this is done to the file it points at.
     pub(crate) fn link_to(
@@ -772,7 +814,7 @@ impl Db {
 
         match (file_ops.hard_link)(&file, to) {
             Ok(()) => Ok(TransferKind::Link),
-            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            Err(e) if is_link_unsupported(&e) => {
                 self.copy_to(file_ops, source, to)?;
                 Ok(TransferKind::Copy)
             }
@@ -813,11 +855,6 @@ impl Db {
         let Some(file) = self.as_file(source)? else {
             return Err(Error::from(Message::MoveFromArchive));
         };
-
-        // Making the directory of `to` can reveal that it is the source.
-        if is_same_entry(file, to) {
-            return Ok(true);
-        }
 
         let metadata = fs::symlink_metadata(file).context(Message::MovingFile)?;
 

@@ -14,7 +14,7 @@ use fanfare::{Data, Diagnostic, Exit, List, Scope, Text};
 
 use crate::bitrates::Bitrates;
 use crate::condition::{Condition, FromCondition, ToCondition};
-use crate::config::{Config, Db, FileOps, Source, is_same_entry, replace};
+use crate::config::{Config, Db, FileOps, Source, replace};
 use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
 use crate::meta::Meta;
@@ -94,7 +94,8 @@ pub struct Audiovert {
     meta_dump_error: bool,
     /// If set, moves files instead of creating hard links when transferring. Of
     /// a symlink only the link itself is removed, not the file it points at.
-    /// Files from archives are always copied.
+    /// Files from archives are always copied. A file which is also converted is
+    /// moved after that, and stays where it is if that fails.
     #[arg(long)]
     r#move: bool,
     /// Bitrates to use when performing conversions. This has the format
@@ -369,6 +370,26 @@ fn write(scope: &Scope, config: &Config, tasks: &mut Tasks) -> Result<(usize, us
             return Err(Error::from(Message::Interrupted));
         }
 
+        let file = match task.source {
+            Source::File { file } => Some(file),
+            Source::Archive { .. } => None,
+        };
+
+        if task.kind.is_move()
+            && !task.exists
+            && file.is_some_and(|file| tasks.keep_files.contains(&file))
+        {
+            let source = tasks.db.describe(&task.source)?;
+
+            group
+                .task(task_name(config, &task.to_path))
+                .skip(format_args!(
+                    "{source} is left in place, since another output made from it failed or needs it"
+                ));
+
+            continue;
+        }
+
         let result = group
             .task(task_name(config, &task.to_path))
             .run(|scope| run_task(scope, config, &tasks.db, &tasks.meta, task));
@@ -377,6 +398,7 @@ fn write(scope: &Scope, config: &Config, tasks: &mut Tasks) -> Result<(usize, us
             task.completed = true;
         } else {
             failed = failed.saturating_add(1);
+            tasks.keep_files.extend(file);
         }
     }
 
@@ -424,6 +446,13 @@ fn run_task(
     }
 
     make_dir(scope, config, &task.to_path)?;
+
+    // Planning can't tell if the path to the destination goes through a
+    // directory which was yet to be made, like `new/../in`.
+    if db.is_own_destination(&task.source, &task.to_path)? {
+        scope.result("already in place");
+        return Ok(());
+    }
 
     let part_path = &task.part_path;
 
@@ -725,15 +754,9 @@ fn trash(scope: &Scope, config: &Config, tasks: &Tasks) -> Result<(usize, usize)
         };
 
         let ok = task.completed
-            && !matches!(
-                task.kind,
-                TaskKind::Transfer {
-                    kind: TransferKind::Move
-                }
-            )
-            // Planning can't tell if the path to the destination goes through a
-            // directory which was yet to be made, like `new/../in`.
-            && !is_same_entry(tasks.db.file(file)?, &task.to_path);
+            && !task.kind.is_move()
+            // As when running the task, planning might not have known.
+            && !tasks.db.is_own_destination(&task.source, &task.to_path)?;
 
         trashable
             .entry(file)
@@ -1007,7 +1030,7 @@ mod tests {
 
     use clap::Parser;
     use fanfare::Severity;
-    use fanfare::testing::Recorder;
+    use fanfare::testing::{Outcome, Recorder};
 
     use crate::bitrates::Bitrates;
     use crate::condition::{Condition, FromCondition, ToCondition};
@@ -1401,6 +1424,40 @@ mod tests {
     }
 
     #[test]
+    fn source_is_copied_if_it_cannot_be_hard_linked() {
+        let unsupported: [fn(&Path, &Path) -> io::Result<()>; 2] = [
+            |_, _| Err(io::Error::from(io::ErrorKind::Unsupported)),
+            // What Linux gives for a filesystem without hard links.
+            |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        ];
+
+        for hard_link in unsupported {
+            for copy_fails in [false, true] {
+                let dir = Dir::new("in/x.mp3", "out/x.mp3");
+
+                let mut config = Config {
+                    file_ops: FileOps {
+                        hard_link,
+                        ..FileOps::default()
+                    },
+                    ..dir.config()
+                };
+
+                if copy_fails {
+                    config.file_ops.copy = copy_partly;
+                }
+
+                assert_eq!(plan_and_write(&config, || {}), (usize::from(copy_fails), 1));
+
+                let expected = if copy_fails { "old" } else { "new" };
+                assert_eq!(dir.read("out/x.mp3"), expected);
+                assert_eq!(dir.list("out"), ["x.mp3"]);
+                assert_eq!(dir.read("in/x.mp3"), "new");
+            }
+        }
+    }
+
+    #[test]
     fn copied_source_which_cannot_be_removed_is_reported() {
         let dir = Dir::new("in/x.mp3", "out/x.mp3");
 
@@ -1654,6 +1711,116 @@ mod tests {
         assert_eq!(dir.read("in/x.mp3"), "new");
         assert_eq!(dir.list("in"), ["x.mp3"]);
         assert!(dir.list("trash").is_empty());
+    }
+
+    #[test]
+    fn destination_path_made_by_the_run_can_be_the_source() {
+        for r#move in [false, true] {
+            for force in [false, true] {
+                let dir = Dir::new("in/x.mp3", "out/y.mp3");
+
+                let config = Config {
+                    force,
+                    r#move,
+                    to_dir: Some(dir.path("new/../in")),
+                    ..dir.config()
+                };
+
+                let (result, messages) = run_one(&config);
+                assert_eq!(result, "already in place");
+                assert!(messages.is_empty(), "{messages:?}");
+                assert_eq!(dir.read("in/x.mp3"), "new");
+                assert_eq!(dir.list("in"), ["x.mp3"]);
+            }
+        }
+    }
+
+    /// Moves flac files and converts them to mp3.
+    fn move_and_convert(dir: &Dir) -> Config {
+        let mut config = Config {
+            run_command: |command, _| {
+                let mut args = command.get_args().skip_while(|arg| *arg != "-i");
+                assert!(Path::new(args.nth(1).unwrap()).exists());
+                write_output(command, ExitStatus::default())
+            },
+            r#move: true,
+            ..dir.config()
+        };
+
+        config.conversion.push(Condition::Same);
+        config
+    }
+
+    #[test]
+    fn source_is_moved_after_it_is_converted() {
+        let dir = Dir::new("in/x.flac", "out/y.mp3");
+
+        assert_eq!(plan_and_write(&move_and_convert(&dir), || {}), (0, 2));
+        assert_eq!(dir.read("out/x.flac"), "new");
+        assert_eq!(dir.read("out/x.mp3"), "converted");
+        assert!(dir.list("in").is_empty());
+    }
+
+    #[test]
+    fn source_is_not_moved_if_converting_it_fails() {
+        for trash_source in [false, true] {
+            let dir = Dir::new("in/x.flac", "out/y.mp3");
+            fs::create_dir(dir.path("trash")).unwrap();
+            fs::write(dir.path("in/z.mp3"), "other").unwrap();
+
+            let config = Config {
+                run_command: |command, _| write_output(command, failure()),
+                trash_source,
+                trash: dir.path("trash"),
+                ..move_and_convert(&dir)
+            };
+
+            let recorder = Recorder::new();
+
+            let error = recorder
+                .step("running")
+                .run(|scope| run(scope, &config))
+                .unwrap_err();
+
+            assert_eq!(error.to_string(), "1 of 3 tasks failed");
+
+            let described = recorder.end();
+
+            let Outcome::Skipped(reason) = described.task("x.flac").outcome() else {
+                panic!("the move was not skipped");
+            };
+
+            assert!(reason.contains("x.flac is left in place"), "{reason}");
+
+            assert_eq!(dir.read("in/x.flac"), "new");
+            assert_eq!(dir.list("in"), ["x.flac"]);
+            assert_eq!(dir.list("out"), ["y.mp3", "z.mp3"]);
+            assert!(dir.list("trash").is_empty());
+
+            // Running it again finishes the job.
+            assert_eq!(plan_and_write(&move_and_convert(&dir), || {}), (0, 2));
+            assert_eq!(dir.list("out"), ["x.flac", "x.mp3", "y.mp3", "z.mp3"]);
+            assert!(dir.list("in").is_empty());
+        }
+    }
+
+    #[test]
+    fn source_is_not_moved_if_another_output_is_not_planned() {
+        let dir = Dir::new("in/x.flac", "out/y.mp3");
+        // Has the same output, and might be walked before or after the other.
+        fs::write(dir.path("in/x.wav"), "wav").unwrap();
+
+        let mut config = move_and_convert(&dir);
+
+        config.conversion.push(Condition::FromTo {
+            from: FromCondition::Exact(Format::Wav),
+            to: ToCondition::Exact(Format::Mp3),
+        });
+
+        assert_eq!(plan_and_write(&config, || {}), (0, 3));
+        assert_eq!(dir.read("out/x.mp3"), "converted");
+        assert_eq!(dir.list("in").len(), 1);
+        assert_eq!(dir.list("out").len(), 3);
     }
 
     #[test]

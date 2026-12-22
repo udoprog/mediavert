@@ -35,8 +35,9 @@
 //! By default, lossless formats (`flac`, `wav`) are converted via `ffmpeg` to
 //! `mp3` at `320 kbps`, and lossy files (`mp3`, `ogg`, `aac`) are hard-linked
 //! into the destination directory so they do not duplicate disk space, or copied if
-//! that is on another filesystem (files read from archives are always copied, and
-//! `--move` moves regular files instead). Custom `-c` / `--conversion` rules and
+//! that is on another filesystem or on one without hard links (files read from
+//! archives are always copied, and `--move` moves regular files instead, once any
+//! conversion of them has succeeded). Custom `-c` / `--conversion` rules and
 //! `--bitrates` let you target any combination of formats.
 //!
 //! Unless `--to <dir>` is specified, conversions happen in place inside the

@@ -37,9 +37,9 @@ folders and `.zip`, `.rar`, or `.7z` archives. It bundles two subcommands
   bitrates), and optionally sorts tracks into `Artist/Album (Year)` folders
   with `--meta`.
 * **Careful file handling.** Hard-links unchanged lossy tracks by default to
-  avoid duplicating disk space. With `--trash-source`, source files are
-  moved to a trash folder (never overwriting existing files) only after
-  every task using them succeeds.
+  avoid duplicating disk space, or copies them to another filesystem. With
+  `--trash-source`, source files are moved to a trash folder (never
+  overwriting existing files) only after every task using them succeeds.
 
 **[Read the manual][manual]** for step-by-step guides and examples.
 
