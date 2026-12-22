@@ -44,6 +44,8 @@ pub(crate) enum Message {
     Opening(PathBuf),
     #[message("Reading pages from {0}")]
     ReadingPages(PathBuf),
+    #[message("Opening the interactive picker, use `--non-interactive` to run without a terminal")]
+    OpeningTerminal,
     #[message("Drawing terminal")]
     DrawingTerminal,
     #[message("Reading terminal event")]

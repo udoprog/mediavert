@@ -1,7 +1,9 @@
+use std::io;
 use std::ops::ControlFlow;
 
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::terminal;
 use ratatui::layout::{Constraint, Layout};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
@@ -622,7 +624,7 @@ impl App {
     pub fn run(&mut self, state: &mut State) -> Result<bool> {
         self.reset();
 
-        let mut terminal = ratatui::init();
+        let mut terminal = open_terminal(ratatui::try_init)?;
         let outcome = self.run_loop(&mut terminal, state);
         ratatui::restore();
         outcome
@@ -720,12 +722,25 @@ impl App {
     }
 }
 
+fn open_terminal<T>(init: impl FnOnce() -> io::Result<T>) -> Result<T> {
+    init()
+        .inspect_err(|_| {
+            // It might have failed halfway. If not even raw mode is enabled there
+            // is nothing to undo, and stdout might not be a terminal.
+            if terminal::is_raw_mode_enabled().unwrap_or(false) {
+                _ = ratatui::try_restore();
+            }
+        })
+        .context(Message::OpeningTerminal)
+}
+
 fn pluralize<'a>(count: usize, singular: &'a str, plural: &'a str) -> &'a str {
     if count == 1 { singular } else { plural }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io;
     use std::ops::ControlFlow;
     use std::path::PathBuf;
     use std::rc::Rc;
@@ -734,8 +749,16 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use super::{App, BooksView, View, VolumesView};
+    use super::{App, BooksView, View, VolumesView, open_terminal};
     use crate::state::{Book, BookSource, BookSourceType, State, Volume};
+
+    #[test]
+    fn missing_terminal_is_an_error() {
+        let e = open_terminal(|| Err::<(), _>(io::Error::other("no tty"))).unwrap_err();
+        let message = format!("{e:#}");
+        assert!(message.contains("--non-interactive"), "{message}");
+        assert!(message.contains("no tty"), "{message}");
+    }
 
     #[test]
     fn shows_labels() {
