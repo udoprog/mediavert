@@ -508,6 +508,15 @@ fn copy_tag(source: &Tag, to: TagType) -> Tag {
 
                 continue;
             }
+            // ID3v2 has comments but no descriptions, which is what a comment
+            // is commonly called in Vorbis comments.
+            ItemKey::Description => {
+                if !tag.push(item.clone()) && source.get(ItemKey::Comment).is_none() {
+                    tag.push(TagItem::new(ItemKey::Comment, item.value().clone()));
+                }
+
+                continue;
+            }
             _ => {
                 tag.push(item.clone());
                 continue;
@@ -830,6 +839,37 @@ mod tests {
         ] {
             assert_eq!(id3v2.get_strings(key).collect::<Vec<_>>(), [value]);
         }
+    }
+
+    #[test]
+    fn description_is_copied_as_comment() {
+        let flac = tag(
+            TagType::VorbisComments,
+            &[(ItemKey::Description, "Description")],
+        );
+
+        let id3v2 = copy_tag(&flac, TagType::Id3v2);
+        assert_eq!(id3v2.get_string(ItemKey::Comment), Some("Description"));
+
+        for items in [
+            [
+                (ItemKey::Description, "Description"),
+                (ItemKey::Comment, "Comment"),
+            ],
+            [
+                (ItemKey::Comment, "Comment"),
+                (ItemKey::Description, "Description"),
+            ],
+        ] {
+            let flac = tag(TagType::VorbisComments, &items);
+            let id3v2 = copy_tag(&flac, TagType::Id3v2);
+            let comments = id3v2.get_strings(ItemKey::Comment).collect::<Vec<_>>();
+            assert_eq!(comments, ["Comment"]);
+        }
+
+        let vorbis = copy_tag(&flac, TagType::VorbisComments);
+        assert_eq!(vorbis.get_string(ItemKey::Description), Some("Description"));
+        assert_eq!(vorbis.get_string(ItemKey::Comment), None);
     }
 
     #[test]
