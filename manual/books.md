@@ -18,6 +18,8 @@ Supported inputs:
 * **Images:** `jpg`/`jpeg`, `png`, `gif`, `bmp`, `webp`, `avif`, and
   `tif`/`tiff`.
 
+Without a path, the current directory is scanned. Hidden files are skipped.
+
 ## Quick start
 
 Suppose you have a series folder where Chapter 1 has both an original release
@@ -95,6 +97,7 @@ its pages are:
 * **A folder below the given path:** the folder relative to that path, such as
   `raw/Chapter 1`.
 * **A folder given directly:** the folder's own name, such as `Chapter 1 fix`.
+  This is also so for `.`, which has the name of the current directory.
 * **The root of an archive:** the archive's name without its extension, such as
   `Chapter 1 fix`.
 * **A folder inside of an archive:** the archive's name followed by the folder,
@@ -160,6 +163,20 @@ and `--summary`.
 * **Safe writes:** each `.cbz` is written to a temporary `.part` file first and
   renamed into place only when complete. Existing output files are never
   overwritten unless `--force` / `-f` is passed.
+
+## Inputs which can't be read
+
+A broken archive or a directory which can't be read is reported, and the other
+volumes are still written. The run then ends with an error saying how many
+inputs could not be read, so that a script can tell that something is missing.
+This is also so after using the interactive picker. A folder with a page which
+can't be read is left out as a whole, instead of writing an incomplete volume.
+
+Symlinks to pages and archives are followed. If the file is also found directly
+it is only used there, with a warning if that leaves a page out of the folder
+with the symlink. Symlinks to directories are skipped with a warning, unless
+they are given as a path themselves. Pages and folders whose names are not
+UTF-8 are skipped with a warning too.
 
 ## Output
 

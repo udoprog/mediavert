@@ -38,8 +38,6 @@ pub(crate) enum Message {
     ExpectedEquals(String),
     #[message("Range '{0}' has no target, use something like '{0}=first'")]
     RangeWithoutTarget(String),
-    #[message("Walking {0}")]
-    Walking(PathBuf),
     #[message("Reading metadata of {0}")]
     ReadingMetadata(PathBuf),
     #[message("Opening {0}")]
@@ -72,10 +70,8 @@ pub(crate) enum Message {
     MissingPages(usize),
     #[message("Interrupted")]
     Interrupted,
-    #[message("1 volume failed")]
-    OneVolumeFailed,
-    #[message("{0} volumes failed")]
-    VolumesFailed(usize),
+    #[message("{0}")]
+    Failures(String),
     #[message("Writing {0} to the archive")]
     WritingEntry(&'static str),
     #[message("Finishing the archive")]
@@ -88,7 +84,6 @@ pub(crate) enum Message {
 enum Source {
     Io(io::Error),
     Fmt(fmt::Error),
-    Walk(ignore::Error),
     Archive(archive::Error),
     Regex(regex::Error),
     ParseInt(ParseIntError),

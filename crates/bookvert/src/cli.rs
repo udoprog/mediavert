@@ -1,11 +1,12 @@
 use core::cmp::Ordering;
+use core::error::Error as _;
 use core::fmt::{self, Write as _};
 use core::mem;
 use core::str::FromStr;
 
 use std::borrow::Cow;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
@@ -18,7 +19,7 @@ use fanfare::{Diagnostic, List, Scope, Text};
 use ignore::WalkBuilder;
 use language_tags::LanguageTag;
 use regex::Regex;
-use relative_path::{RelativePath, RelativePathBuf};
+use relative_path::RelativePathBuf;
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -83,7 +84,8 @@ pub struct Bookvert {
     /// Overwrite existing files.
     #[arg(long, short = 'f')]
     force: bool,
-    /// Non-interactive mode: errors out if a choice is required.
+    /// Non-interactive mode: errors out if a choice is required. An input which
+    /// cannot be read is skipped, and is an error once the rest is written.
     #[arg(long, short = 'n')]
     non_interactive: bool,
     /// Perform a trial run with no changes made.
@@ -136,7 +138,9 @@ pub struct Bookvert {
     /// The number of digits in the volume number to use. If set to 0, the width fits the largest volume number.
     #[arg(long, default_value_t = 3)]
     volume_digits: usize,
-    /// Directories and archives to convert.
+    /// Directories and archives to convert. Symlinks to files are followed, but
+    /// symlinks to directories are only if they are given here.
+    #[arg(default_value = ".")]
     path: Vec<PathBuf>,
 }
 
@@ -623,9 +627,13 @@ pub fn entry(scope: &Scope, opts: &Bookvert) -> Result<()> {
             .with_context(|| Message::ParsingPickPredicate(pat.clone()))?;
     }
 
-    let books = scope
-        .step("scanning")
-        .run(|scope| scan(scope, &opts.path))?;
+    let mut unreadable = Unreadable::default();
+
+    let step = scope.step("scanning");
+    let books = scan(&step, &opts.path, &mut unreadable);
+    step.ok();
+
+    let unreadable = unreadable.places.len();
 
     let step = scope.step("grouping");
     let mut state = group_books(&step, opts, &picker, books);
@@ -633,7 +641,7 @@ pub fn entry(scope: &Scope, opts: &Bookvert) -> Result<()> {
 
     if state.volumes.is_empty() {
         scope.warning("No books found or matched");
-        return Ok(());
+        return outcome(0, unreadable);
     }
 
     // Automatically determine name to use if possible.
@@ -658,13 +666,96 @@ pub fn entry(scope: &Scope, opts: &Bookvert) -> Result<()> {
         .run(|scope| pick(scope, opts, &mut state))?;
 
     let volume_name = state.name.as_deref().context(Message::MissingVolumeName)?;
-    write_volumes(scope, opts, &state, volume_name)
+    let failed = write_volumes(scope, opts, &state, volume_name)?;
+    outcome(failed, unreadable)
+}
+
+/// The result of a run in which this many volumes could not be written, and
+/// this many inputs could not be read.
+fn outcome(failed: usize, unreadable: usize) -> Result<()> {
+    let mut failures = Vec::new();
+
+    if failed > 0 {
+        failures.push(format!("{failed} {} failed", plural(failed, "volume")));
+    }
+
+    if unreadable > 0 {
+        let inputs = plural(unreadable, "input");
+        failures.push(format!("{unreadable} {inputs} could not be read"));
+    }
+
+    if failures.is_empty() {
+        return Ok(());
+    }
+
+    Err(Error::from(Message::Failures(failures.join(", "))))
+}
+
+/// Where the inputs are which could not be read.
+#[derive(Default)]
+struct Unreadable {
+    places: HashSet<PathBuf>,
+}
+
+impl Unreadable {
+    /// Returns `false` if `path` is known already, since inputs may overlap.
+    fn insert(&mut self, path: &Path) -> bool {
+        self.places.insert(place(path))
+    }
+
+    fn report(&mut self, scope: &Scope, path: &Path, message: impl fmt::Display) {
+        if self.insert(path) {
+            scope.emit(Diagnostic::error(message).file(path.display()));
+        }
+    }
+}
+
+/// Where `path` is, however it is written.
+fn place(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+}
+
+/// The path which walking failed at, and the cause without that path.
+fn walk_error(e: &ignore::Error) -> (Option<&Path>, String) {
+    let mut e = e;
+    let mut at = None;
+
+    loop {
+        e = match e {
+            ignore::Error::WithPath { path, err } => {
+                at = Some(path.as_path());
+                err
+            }
+            ignore::Error::WithDepth { err, .. } => err,
+            _ => break,
+        };
+    }
+
+    let cause = match e.io_error().and_then(|e| e.source()) {
+        Some(cause) => cause.to_string(),
+        None => e.to_string(),
+    };
+
+    (at, cause)
+}
+
+/// An image which was found through the path `input`.
+struct Image<'a> {
+    input: &'a Path,
+    path: PathBuf,
+    ext: &'static str,
+    is_link: bool,
 }
 
 /// Finds the books in `paths`, from directories of images and from archives.
-fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>> {
-    let mut files = Vec::new();
+fn scan(
+    scope: &Scope,
+    paths: &[PathBuf],
+    unreadable: &mut Unreadable,
+) -> BTreeMap<BookLocation, Book> {
+    let mut images = Vec::new();
     let mut archives = Vec::new();
+    let mut linked_archives = Vec::new();
 
     for from_path in paths {
         scope.activity(from_path.display());
@@ -678,13 +769,35 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
             .build();
 
         for p in walk {
-            let entry = p.with_context(|| Message::Walking(from_path.clone()))?;
+            let entry = match p {
+                Ok(entry) => entry,
+                Err(e) => {
+                    let (path, cause) = walk_error(&e);
+                    let path = path.unwrap_or(from_path);
+                    unreadable.report(scope, path, format_args!("Cannot read: {cause}"));
+                    continue;
+                }
+            };
 
             let Some(ty) = entry.file_type() else {
                 continue;
             };
 
-            if !ty.is_file() {
+            let is_link = entry.path_is_symlink();
+
+            if ty.is_symlink() && entry.depth() > 0 {
+                match fs::metadata(entry.path()) {
+                    Ok(m) if m.is_dir() => {
+                        let diagnostic = Diagnostic::warning("Skipped, a symlink to a directory");
+                        scope.emit(diagnostic.file(entry.path().display()));
+                        continue;
+                    }
+                    Ok(m) if !m.is_file() => continue,
+                    // One which can't be followed fails once it is read, if it
+                    // is named like a page or an archive.
+                    _ => {}
+                }
+            } else if !ty.is_file() {
                 continue;
             }
 
@@ -694,7 +807,12 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
                 .extension()
                 .and_then(|e| Archive::from_ext(e.to_str()?))
             {
-                archives.push((path, archive));
+                if is_link {
+                    linked_archives.push((path, archive));
+                } else {
+                    archives.push((path, archive));
+                }
+
                 continue;
             }
 
@@ -702,37 +820,41 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
                 continue;
             };
 
-            files.push((from_path, path, ext));
+            images.push(Image {
+                input: from_path,
+                path,
+                ext,
+                is_link,
+            });
         }
     }
 
     scope.clear_activity();
-    files.sort_by(|(a_from, a, _), (b_from, b, _)| {
-        a_from.cmp(b_from).then_with(|| {
-            natural_cmp(
-                a.as_os_str().as_encoded_bytes(),
-                b.as_os_str().as_encoded_bytes(),
-            )
-        })
-    });
 
-    let mut books = directory_books(&files, |path| {
-        Ok((fs::canonicalize(path)?, fs::metadata(path)?.len()))
-    })?;
+    let mut books = directory_books(
+        scope,
+        images,
+        |path| Ok((fs::canonicalize(path)?, fs::metadata(path)?.len())),
+        |path| fs::canonicalize(path),
+        unreadable,
+    );
 
-    let archives = unique_archives(archives, |path| {
-        fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
-    });
-
+    // A file is preferred over the links to it.
+    archives.append(&mut linked_archives);
+    let archives = unique_archives(archives, place);
     let total = archives.len();
 
     for (n, (archive_path, archive)) in archives.into_iter().enumerate() {
         scope.progress(n, total);
 
         // A broken archive fails its own step, and the others are still read.
-        _ = scope
+        let result = scope
             .step(format_args!("reading {}", archive_path.display()))
             .run(|scope| read_archive(scope, &archive_path, archive, &mut books));
+
+        if result.is_err() {
+            unreadable.insert(&archive_path);
+        }
     }
 
     scope.clear_progress();
@@ -741,35 +863,76 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
         books.len(),
         plural(books.len(), "book")
     ));
-    Ok(books)
+    books
 }
 
-/// Builds the books of the directories of `files`, each given with the input it
-/// was found through. `stat` says where a file is and how large it is, so that
-/// one which overlapping inputs find again is only a page once.
+/// Builds the books of the directories which `images` are in. `stat` says where
+/// a file is and how large it is, so that one which is found again, through an
+/// overlapping input or a symlink, is only a page once. `resolve` gives the
+/// canonical path of a directory.
+///
+/// A directory with a page which can't be read has no book, since that would be
+/// incomplete.
 fn directory_books(
-    files: &[(&PathBuf, PathBuf, &'static str)],
+    scope: &Scope,
+    mut images: Vec<Image<'_>>,
     mut stat: impl FnMut(&Path) -> io::Result<(PathBuf, u64)>,
-) -> Result<BTreeMap<BookLocation, Book>> {
-    let mut books = BTreeMap::<BookLocation, _>::new();
-    let mut seen = HashSet::new();
+    resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+    unreadable: &mut Unreadable,
+) -> BTreeMap<BookLocation, Book> {
+    // A file is preferred over the links to it.
+    images.sort_by(|a, b| {
+        let by_link = a.is_link.cmp(&b.is_link);
+        let by_input = by_link.then_with(|| a.input.cmp(b.input));
 
-    for &(from_path, ref from, ext) in files {
+        by_input.then_with(|| {
+            natural_cmp(
+                a.path.as_os_str().as_encoded_bytes(),
+                b.path.as_os_str().as_encoded_bytes(),
+            )
+        })
+    });
+
+    let mut books = BTreeMap::<BookLocation, Book>::new();
+    // Where each page is, and if it was found through a link.
+    let mut seen = HashMap::<PathBuf, bool>::new();
+    // Directories without a book, which have been reported.
+    let mut skipped = HashSet::new();
+    let mut left_out = BTreeMap::<PathBuf, usize>::new();
+
+    for image in images {
+        let from = &image.path;
+
         let Some(dir) = from.parent() else {
             continue;
         };
 
-        let Some(path) = from
-            .file_name()
-            .and_then(OsStr::to_str)
-            .map(RelativePath::new)
-        else {
+        if skipped.contains(dir) {
+            continue;
+        }
+
+        let Some(path) = from.file_name().and_then(OsStr::to_str) else {
+            let diagnostic = Diagnostic::warning("Skipped, the name is not UTF-8");
+            scope.emit(diagnostic.file(from.display()));
             continue;
         };
 
-        let (place, size) = stat(from).with_context(|| Message::ReadingMetadata(from.clone()))?;
+        let (place, size) = match stat(from) {
+            Ok(stat) => stat,
+            Err(e) => {
+                let message = format_args!("Cannot read page, skipping its directory: {e}");
+                unreadable.report(scope, from, message);
+                skipped.insert(dir.to_owned());
+                continue;
+            }
+        };
 
-        if seen.contains(&place) {
+        if let Some(&seen_as_link) = seen.get(&place) {
+            if image.is_link && !seen_as_link {
+                let count = left_out.entry(dir.to_owned()).or_default();
+                *count = count.saturating_add(1);
+            }
+
             continue;
         }
 
@@ -779,25 +942,51 @@ fn directory_books(
 
         let book = match books.entry(location) {
             Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let Some(book) = directory_book(from_path, dir) else {
+            Entry::Vacant(e) => match directory_book(image.input, dir, &resolve) {
+                Ok(book) => e.insert(book),
+                Err(reason) => {
+                    let diagnostic = Diagnostic::warning(format_args!("Skipped, {reason}"));
+                    scope.emit(diagnostic.file(dir.display()));
+                    skipped.insert(dir.to_owned());
                     continue;
-                };
-
-                e.insert(book)
-            }
+                }
+            },
         };
 
-        seen.insert(place);
+        seen.insert(place, image.is_link);
 
         book.pages.push(Page {
-            path: path.to_owned(),
+            path: RelativePathBuf::from(path),
             metadata: PageMetadata { size },
-            ext,
+            ext: image.ext,
         });
     }
 
-    Ok(books)
+    books.retain(|location, _| match location {
+        BookLocation::Directory { dir } => !skipped.contains(dir),
+        BookLocation::Archive { .. } => true,
+    });
+
+    for book in books.values_mut() {
+        // Pages which are links come last.
+        sort_pages(&mut book.pages);
+    }
+
+    for (dir, count) in left_out {
+        if skipped.contains(&dir) {
+            continue;
+        }
+
+        let pages = plural(count, "page");
+        let message = format!("Left out {count} {pages}, symlinks to files which are also found");
+        scope.emit(Diagnostic::warning(message).file(dir.display()));
+    }
+
+    books
+}
+
+fn sort_pages(pages: &mut [Page]) {
+    pages.sort_by(|a, b| natural_cmp(a.path.as_str().as_bytes(), b.path.as_str().as_bytes()));
 }
 
 /// Keeps the first of the `archives` which `place` says are the same file.
@@ -848,10 +1037,33 @@ fn split_number(mut input: &[u8]) -> (&[u8], &[u8]) {
     input.split_at_checked(end).unwrap_or((input, &[]))
 }
 
-/// Builds the book of the pages in `dir`, found through the input `from_path`.
-fn directory_book(from_path: &Path, dir: &Path) -> Option<Book> {
-    let dir_name = dir.file_name()?.to_str()?;
-    let name = RelativePathBuf::from_path(dir.strip_prefix(from_path).ok()?).ok()?;
+/// Builds the book of the pages in `dir`, found through the input `from_path`,
+/// or says why it can't be one. `resolve` gives the canonical path of a
+/// directory, which has the name of one given as `.` or `..`.
+fn directory_book(
+    from_path: &Path,
+    dir: &Path,
+    resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+) -> Result<Book, &'static str> {
+    const NOT_UTF8: &str = "the name is not UTF-8";
+
+    let Ok(name) = dir.strip_prefix(from_path) else {
+        return Err("give the directory an image is in instead of the image");
+    };
+
+    let name = RelativePathBuf::from_path(name).map_err(|_| NOT_UTF8)?;
+
+    let resolved;
+
+    let dir_name = match dir.file_name() {
+        Some(dir_name) => dir_name,
+        None => {
+            resolved = resolve(dir).unwrap_or_default();
+            resolved.file_name().ok_or("the directory has no name")?
+        }
+    };
+
+    let dir_name = dir_name.to_str().ok_or(NOT_UTF8)?;
     let (number, numbers) = volume_number(dir_name);
 
     let label = if name.as_str().is_empty() {
@@ -860,7 +1072,7 @@ fn directory_book(from_path: &Path, dir: &Path) -> Option<Book> {
         name.as_str()
     };
 
-    Some(Book {
+    Ok(Book {
         source: BookSource {
             path: dir.to_owned(),
             kind: BookSourceType::Directory,
@@ -920,7 +1132,7 @@ fn archive_books(
     archive: Archive,
     mut pages: Vec<Page>,
 ) -> BTreeMap<BookLocation, Book> {
-    pages.sort_by(|a, b| natural_cmp(a.path.as_str().as_bytes(), b.path.as_str().as_bytes()));
+    sort_pages(&mut pages);
 
     let mut pages_by_dir = BTreeMap::<_, Vec<_>>::new();
 
@@ -1138,8 +1350,14 @@ fn check_picks(scope: &Scope, state: &State) -> bool {
     is_fine
 }
 
-/// Writes the picked book of each volume, as a task of its own.
-fn write_volumes(scope: &Scope, opts: &Bookvert, state: &State, volume_name: &str) -> Result<()> {
+/// Writes the picked book of each volume, as a task of its own, and returns how
+/// many failed.
+fn write_volumes(
+    scope: &Scope,
+    opts: &Bookvert,
+    state: &State,
+    volume_name: &str,
+) -> Result<usize> {
     let volume_digits = if opts.volume_digits == 0 {
         let max = state.volumes.iter().map(|v| v.number).max().unwrap_or(0);
         max.checked_ilog10().map_or(1, |n| n as usize + 1)
@@ -1177,15 +1395,11 @@ fn write_volumes(scope: &Scope, opts: &Bookvert, state: &State, volume_name: &st
             .run(|scope| write_volume(scope, opts, volume_name, volume, book, &file_name))
             .is_err()
         {
-            failed += 1;
+            failed = failed.saturating_add(1);
         }
     }
 
-    match failed {
-        0 => Ok(()),
-        1 => Err(Error::from(Message::OneVolumeFailed)),
-        n => Err(Error::from(Message::VolumesFailed(n))),
-    }
+    Ok(failed)
 }
 
 /// Writes `book` as the .cbz archive `file_name` in the output directory.
@@ -1643,6 +1857,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::{Component, Path, PathBuf};
     use std::rc::Rc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::{env, fs, io, process};
 
     use archive::Archive;
     use clap::Parser;
@@ -1651,9 +1867,9 @@ mod tests {
     use relative_path::RelativePathBuf;
 
     use super::{
-        Book, BookLocation, BookSource, BookSourceType, Bookvert, Page, PageMetadata, Pat, Picker,
-        State, Volume, archive_books, check_picks, config_info, directory_book, directory_books,
-        group_books, natural_cmp, unique_archives, write_volumes,
+        Book, BookLocation, BookSource, BookSourceType, Bookvert, Image, Page, PageMetadata, Pat,
+        Picker, State, Unreadable, Volume, archive_books, check_picks, config_info, directory_book,
+        directory_books, entry, group_books, natural_cmp, outcome, unique_archives, write_volumes,
     };
 
     fn book(dir: &str, name: &str, pages: usize) -> Book {
@@ -1778,8 +1994,7 @@ mod tests {
         let result = write_volumes(&recorder, &opts, &state, "../escape");
         let described = recorder.end();
 
-        let error = result.unwrap_err();
-        assert_eq!(error.to_string(), "1 volume failed");
+        assert_eq!(result.unwrap(), 1);
 
         let task = described
             .group("writing (dry run)")
@@ -1806,12 +2021,16 @@ mod tests {
         archive_books(Path::new(path), Archive::Zip, pages)
     }
 
+    fn unresolved(path: &Path) -> io::Result<PathBuf> {
+        panic!("{} has a name", path.display());
+    }
+
     /// Folders which are given directly.
     fn given(dirs: &[&str]) -> BTreeMap<BookLocation, Book> {
         dirs.iter()
             .map(|dir| {
                 let dir = PathBuf::from(dir);
-                let book = directory_book(&dir, &dir).unwrap();
+                let book = directory_book(&dir, &dir, unresolved).unwrap();
                 (BookLocation::Directory { dir }, book)
             })
             .collect()
@@ -1842,7 +2061,7 @@ mod tests {
     #[test]
     fn directory_labels() {
         let label = |from: &str, dir: &str| {
-            let book = directory_book(Path::new(from), Path::new(dir)).unwrap();
+            let book = directory_book(Path::new(from), Path::new(dir), unresolved).unwrap();
             (book.label, book.name, book.number)
         };
 
@@ -2021,6 +2240,15 @@ mod tests {
         out
     }
 
+    fn image(input: &Path, path: PathBuf, is_link: bool) -> Image<'_> {
+        Image {
+            input,
+            path,
+            ext: "jpg",
+            is_link,
+        }
+    }
+
     #[test]
     fn overlapping_inputs_count_pages_once() {
         let folder = "n/Chapter 1 fix";
@@ -2031,7 +2259,7 @@ mod tests {
             ["n", folder],
         ] {
             let inputs = inputs.map(PathBuf::from);
-            let files = inputs
+            let images = inputs
                 .iter()
                 .flat_map(|input| {
                     let dir = if input == Path::new("n") {
@@ -2040,11 +2268,20 @@ mod tests {
                         input
                     };
 
-                    ["1.jpg", "2.jpg"].map(|page| (input, dir.join(page), "jpg"))
+                    ["1.jpg", "2.jpg"].map(|page| image(input, dir.join(page), false))
                 })
                 .collect::<Vec<_>>();
 
-            let books = directory_books(&files, |path| Ok((placed(path), 100))).unwrap();
+            let recorder = Recorder::new();
+            let books = directory_books(
+                &recorder,
+                images,
+                |path| Ok((placed(path), 100)),
+                unresolved,
+                &mut Unreadable::default(),
+            );
+            assert!(recorder.end().diagnostics().is_empty());
+
             let pages = books.values().map(|b| b.pages.len()).collect::<Vec<_>>();
             assert_eq!(pages, [2], "{inputs:?}");
         }
@@ -2094,5 +2331,279 @@ mod tests {
         assert!(matches!("..=5".parse(), Ok(Pat::RangeToInclusive(5))));
         assert!(matches!("1..5".parse(), Ok(Pat::Range(1, 5))));
         assert!(matches!("1..=5".parse(), Ok(Pat::RangeInclusive(1, 5))));
+    }
+
+    #[test]
+    fn unnamed_directories_are_resolved() {
+        let input = Path::new(".");
+        let resolve = |_: &Path| Ok(PathBuf::from("/books/Chapter 3"));
+
+        let book = directory_book(input, input, resolve).unwrap();
+        assert_eq!(book.label, "Chapter 3");
+        assert_eq!(book.name, "");
+        assert_eq!(book.number, Some(3));
+
+        // Those below have a name of their own.
+        let book = directory_book(input, Path::new("./Chapter 1"), unresolved).unwrap();
+        assert_eq!(book.label, "Chapter 1");
+        assert_eq!(book.name, "Chapter 1");
+
+        assert!(directory_book(input, input, |_| Ok(PathBuf::from("/"))).is_err());
+    }
+
+    #[test]
+    fn files_are_preferred_over_links() {
+        let input = Path::new("n");
+        let targets = [("n/1 a/2.jpg", "n/2 b/2.jpg"), ("n/1 a/3.jpg", "x/3.jpg")];
+
+        let images = vec![
+            image(input, PathBuf::from("n/1 a/2.jpg"), true),
+            image(input, PathBuf::from("n/1 a/3.jpg"), true),
+            image(input, PathBuf::from("n/1 a/10.jpg"), false),
+            image(input, PathBuf::from("n/2 b/2.jpg"), false),
+        ];
+
+        let recorder = Recorder::new();
+        let books = directory_books(
+            &recorder,
+            images,
+            |path| {
+                let target = targets.iter().find(|(link, _)| Path::new(link) == path);
+                Ok((target.map_or(path, |(_, to)| Path::new(to)).to_owned(), 1))
+            },
+            unresolved,
+            &mut Unreadable::default(),
+        );
+        let described = recorder.end();
+
+        let pages = books
+            .values()
+            .map(|b| b.pages.iter().map(|p| p.path.as_str()).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(pages, [vec!["3.jpg", "10.jpg"], vec!["2.jpg"]]);
+
+        let diagnostics = described.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].file(), Some("n/1 a"));
+        assert!(diagnostics[0].message().starts_with("Left out 1 page,"));
+    }
+
+    #[test]
+    fn directories_with_an_unreadable_page_have_no_book() {
+        let input = Path::new("n");
+        let images = ["n/1/1.jpg", "n/1/2.jpg", "n/1/3.jpg", "n/2/1.jpg"]
+            .map(|path| image(input, PathBuf::from(path), false));
+
+        let recorder = Recorder::new();
+        let mut unreadable = Unreadable::default();
+
+        let books = directory_books(
+            &recorder,
+            images.into(),
+            |path| {
+                if path.ends_with("1/2.jpg") {
+                    return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+                }
+
+                Ok((path.to_owned(), 1))
+            },
+            unresolved,
+            &mut unreadable,
+        );
+
+        let described = recorder.end();
+        let labels = books.values().map(|b| &b.label[..]).collect::<Vec<_>>();
+        assert_eq!(labels, ["2"]);
+        assert_eq!(unreadable.places.len(), 1);
+
+        let diagnostics = described.diagnostics();
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].severity(), Severity::Error);
+        assert_eq!(diagnostics[0].file(), Some("n/1/2.jpg"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn names_which_are_not_utf8_are_warned_about() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let input = Path::new("n");
+        let path = |bytes: &[u8]| PathBuf::from(OsStr::from_bytes(bytes));
+
+        let images = vec![
+            image(input, path(b"n/1/1.jpg"), false),
+            image(input, path(b"n/1/\xff.jpg"), false),
+            image(input, path(b"n/2 \xff/1.jpg"), false),
+            image(input, path(b"n/2 \xff/2.jpg"), false),
+        ];
+
+        let recorder = Recorder::new();
+        let books = directory_books(
+            &recorder,
+            images,
+            |path| Ok((path.to_owned(), 1)),
+            unresolved,
+            &mut Unreadable::default(),
+        );
+        let described = recorder.end();
+        assert_eq!(books.len(), 1);
+
+        let diagnostics = described.diagnostics();
+        let files = diagnostics.iter().map(|d| d.file()).collect::<Vec<_>>();
+        assert_eq!(files, [Some("n/1/\u{fffd}.jpg"), Some("n/2 \u{fffd}")]);
+        assert!(
+            diagnostics
+                .iter()
+                .all(|d| d.severity() == Severity::Warning)
+        );
+    }
+
+    #[test]
+    fn outcomes_count_what_went_wrong() {
+        let message = |failed, unreadable| outcome(failed, unreadable).map_err(|e| e.to_string());
+
+        assert_eq!(message(0, 0), Ok(()));
+        assert_eq!(message(1, 0), Err("1 volume failed".to_owned()));
+        assert_eq!(
+            message(2, 1),
+            Err("2 volumes failed, 1 input could not be read".to_owned())
+        );
+    }
+
+    /// A directory which is removed once dropped.
+    struct Dir {
+        path: PathBuf,
+    }
+
+    impl Dir {
+        fn new() -> Self {
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = env::temp_dir().join(format!("bookvert-test-{}-{n}", process::id()));
+            fs::create_dir(&path).unwrap();
+            Self { path }
+        }
+
+        fn path(&self, path: &str) -> PathBuf {
+            self.path.join(path)
+        }
+
+        fn write(&self, path: &str) {
+            let path = self.path(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "contents").unwrap();
+        }
+
+        /// Runs on `in` without the picker, returning the error, the
+        /// diagnostics and the files written to `out`.
+        fn run(&self) -> (Option<String>, Vec<(Severity, String)>, Vec<String>) {
+            let out = self.path("out");
+            fs::create_dir_all(&out).unwrap();
+
+            let input = self.path("in");
+            let opts = opts(&[
+                "-n",
+                "--name=X",
+                "--out",
+                out.to_str().unwrap(),
+                input.to_str().unwrap(),
+            ]);
+
+            let recorder = Recorder::new();
+            let error = entry(&recorder, &opts).err().map(|e| e.to_string());
+
+            let diagnostics = recorder
+                .end()
+                .diagnostics()
+                .iter()
+                .map(|d| {
+                    let file = Path::new(d.file().unwrap_or_default());
+                    let file = file.strip_prefix(&input).unwrap_or(file);
+                    (d.severity(), file.display().to_string())
+                })
+                .collect();
+
+            let mut written = fs::read_dir(&out)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect::<Vec<_>>();
+            written.sort();
+            (error, diagnostics, written)
+        }
+    }
+
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn broken_archive_fails_after_the_rest_is_written() {
+        let dir = Dir::new();
+        dir.write("in/Vol 1/1.jpg");
+        dir.write("in/Vol 2.zip");
+        dir.write("in/Vol 3/1.jpg");
+
+        let (error, _, written) = dir.run();
+        assert_eq!(error.as_deref(), Some("1 input could not be read"));
+        assert_eq!(written, ["X 001.cbz", "X 003.cbz"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_directory_fails_after_the_rest_is_written() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = Dir::new();
+        dir.write("in/Vol 1/1.jpg");
+        dir.write("in/Vol 2/1.jpg");
+
+        let locked = dir.path("in/Vol 2");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        // Permissions don't apply to root.
+        if fs::read_dir(&locked).is_err() {
+            let (error, diagnostics, written) = dir.run();
+            assert_eq!(error.as_deref(), Some("1 input could not be read"));
+            assert_eq!(diagnostics, [(Severity::Error, "Vol 2".to_owned())]);
+            assert_eq!(written, ["X 001.cbz"]);
+        }
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_are_followed_for_files() {
+        use std::os::unix::fs::symlink;
+
+        let dir = Dir::new();
+        dir.write("elsewhere/1.jpg");
+        fs::create_dir_all(dir.path("in/Vol 1")).unwrap();
+        symlink(dir.path("elsewhere/1.jpg"), dir.path("in/Vol 1/1.jpg")).unwrap();
+        symlink(dir.path("elsewhere"), dir.path("in/Vol 2")).unwrap();
+
+        let (error, diagnostics, written) = dir.run();
+        assert_eq!(error, None);
+        assert_eq!(diagnostics, [(Severity::Warning, "Vol 2".to_owned())]);
+        assert_eq!(written, ["X 001.cbz"]);
+
+        // An incomplete volume is not written.
+        dir.write("in/Vol 3/1.jpg");
+        symlink("missing.jpg", dir.path("in/Vol 3/2.jpg")).unwrap();
+        symlink("missing.txt", dir.path("in/Vol 3/2.txt")).unwrap();
+
+        let (error, _, written) = dir.run();
+        assert_eq!(error.as_deref(), Some("1 input could not be read"));
+        assert_eq!(written, ["X 001.cbz"]);
+    }
+
+    #[test]
+    fn the_current_directory_is_the_default() {
+        assert_eq!(opts(&[]).path, [Path::new(".")]);
+        assert_eq!(opts(&["a", "b"]).path, [Path::new("a"), Path::new("b")]);
     }
 }

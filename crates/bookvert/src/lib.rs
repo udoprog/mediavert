@@ -47,6 +47,11 @@
 //! > cargo run -p bookvert -- --dry-run --out /tmp/out "examples/That time I sorted books"
 //! > ```
 //!
+//! Without a path, the current directory is scanned. An input which can't be read,
+//! such as a broken archive, is reported and skipped, and the run ends with an
+//! error once the other volumes are written. Symlinks to files are followed, but
+//! symlinks to directories are only if they are given as a path.
+//!
 //! Each book gets a volume number from its folder name (or archive name, when
 //! an archive holds a single folder or pages at the archive root): the number
 //! after the first volume or chapter keyword (`vol`, `volume`, `v`, `ch`,
