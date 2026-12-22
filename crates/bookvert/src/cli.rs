@@ -4,8 +4,8 @@ use core::mem;
 use core::str::FromStr;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
@@ -716,47 +716,13 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
         })
     });
 
-    let mut books = BTreeMap::<BookLocation, _>::new();
+    let mut books = directory_books(&files, |path| {
+        Ok((fs::canonicalize(path)?, fs::metadata(path)?.len()))
+    })?;
 
-    for (from_path, from, ext) in &files {
-        let Some(dir) = from.parent() else {
-            continue;
-        };
-
-        let Some(path) = from
-            .file_name()
-            .and_then(OsStr::to_str)
-            .map(RelativePath::new)
-        else {
-            continue;
-        };
-
-        let location = BookLocation::Directory {
-            dir: dir.to_owned(),
-        };
-
-        let book = match books.entry(location) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let Some(book) = directory_book(from_path, dir) else {
-                    continue;
-                };
-
-                e.insert(book)
-            }
-        };
-
-        let metadata = match fs::metadata(from) {
-            Ok(m) => PageMetadata { size: m.len() },
-            Err(e) => return Err(e).with_context(|| Message::ReadingMetadata(from.clone())),
-        };
-
-        book.pages.push(Page {
-            path: path.to_owned(),
-            metadata,
-            ext,
-        });
-    }
+    let archives = unique_archives(archives, |path| {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+    });
 
     let total = archives.len();
 
@@ -776,6 +742,72 @@ fn scan(scope: &Scope, paths: &[PathBuf]) -> Result<BTreeMap<BookLocation, Book>
         plural(books.len(), "book")
     ));
     Ok(books)
+}
+
+/// Builds the books of the directories of `files`, each given with the input it
+/// was found through. `stat` says where a file is and how large it is, so that
+/// one which overlapping inputs find again is only a page once.
+fn directory_books(
+    files: &[(&PathBuf, PathBuf, &'static str)],
+    mut stat: impl FnMut(&Path) -> io::Result<(PathBuf, u64)>,
+) -> Result<BTreeMap<BookLocation, Book>> {
+    let mut books = BTreeMap::<BookLocation, _>::new();
+    let mut seen = HashSet::new();
+
+    for &(from_path, ref from, ext) in files {
+        let Some(dir) = from.parent() else {
+            continue;
+        };
+
+        let Some(path) = from
+            .file_name()
+            .and_then(OsStr::to_str)
+            .map(RelativePath::new)
+        else {
+            continue;
+        };
+
+        let (place, size) = stat(from).with_context(|| Message::ReadingMetadata(from.clone()))?;
+
+        if seen.contains(&place) {
+            continue;
+        }
+
+        let location = BookLocation::Directory {
+            dir: dir.to_owned(),
+        };
+
+        let book = match books.entry(location) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let Some(book) = directory_book(from_path, dir) else {
+                    continue;
+                };
+
+                e.insert(book)
+            }
+        };
+
+        seen.insert(place);
+
+        book.pages.push(Page {
+            path: path.to_owned(),
+            metadata: PageMetadata { size },
+            ext,
+        });
+    }
+
+    Ok(books)
+}
+
+/// Keeps the first of the `archives` which `place` says are the same file.
+fn unique_archives(
+    mut archives: Vec<(PathBuf, Archive)>,
+    place: impl Fn(&Path) -> PathBuf,
+) -> Vec<(PathBuf, Archive)> {
+    let mut seen = HashSet::new();
+    archives.retain(|(path, _)| seen.insert(place(path)));
+    archives
 }
 
 /// Compares names so that `page2` sorts before `page10`: runs of digits by
@@ -1491,7 +1523,7 @@ fn config_info(
     writeln!(
         o,
         "  <Title>{}</Title>",
-        xml_escape(&format!("{name}{}", volume.number))
+        xml_escape(&title(name, volume.number))
     )?;
 
     let series = opts.series.as_deref().unwrap_or(name);
@@ -1529,6 +1561,15 @@ fn config_info(
 
     writeln!(o, "</ComicInfo>")?;
     Ok(o)
+}
+
+/// The title of a volume, which is its series name and number.
+fn title(name: &str, number: u32) -> String {
+    if name.is_empty() {
+        number.to_string()
+    } else {
+        format!("{name} {number}")
+    }
 }
 
 /// Terminal escape.
@@ -1600,7 +1641,7 @@ fn xml_escape(input: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
+    use std::path::{Component, Path, PathBuf};
     use std::rc::Rc;
 
     use archive::Archive;
@@ -1611,8 +1652,8 @@ mod tests {
 
     use super::{
         Book, BookLocation, BookSource, BookSourceType, Bookvert, Page, PageMetadata, Pat, Picker,
-        State, Volume, archive_books, check_picks, directory_book, group_books, natural_cmp,
-        write_volumes,
+        State, Volume, archive_books, check_picks, config_info, directory_book, directory_books,
+        group_books, natural_cmp, unique_archives, write_volumes,
     };
 
     fn book(dir: &str, name: &str, pages: usize) -> Book {
@@ -1960,6 +2001,81 @@ mod tests {
             .flat_map(|b| b.pages.iter().map(|p| p.path.as_str()))
             .collect::<Vec<_>>();
         assert_eq!(pages, ["1.jpg", "2.jpg", "10.jpg"]);
+    }
+
+    /// Where `path` is, in a filesystem where `.` and `..` are all that make
+    /// two spellings differ.
+    fn placed(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+
+        for c in path.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                c => out.push(c),
+            }
+        }
+
+        out
+    }
+
+    #[test]
+    fn overlapping_inputs_count_pages_once() {
+        let folder = "n/Chapter 1 fix";
+
+        for inputs in [
+            [folder, folder],
+            [folder, "n/../n/Chapter 1 fix"],
+            ["n", folder],
+        ] {
+            let inputs = inputs.map(PathBuf::from);
+            let files = inputs
+                .iter()
+                .flat_map(|input| {
+                    let dir = if input == Path::new("n") {
+                        Path::new(folder)
+                    } else {
+                        input
+                    };
+
+                    ["1.jpg", "2.jpg"].map(|page| (input, dir.join(page), "jpg"))
+                })
+                .collect::<Vec<_>>();
+
+            let books = directory_books(&files, |path| Ok((placed(path), 100))).unwrap();
+            let pages = books.values().map(|b| b.pages.len()).collect::<Vec<_>>();
+            assert_eq!(pages, [2], "{inputs:?}");
+        }
+    }
+
+    #[test]
+    fn overlapping_inputs_read_archives_once() {
+        let archives = ["n/1.zip", "n/./../n/1.zip", "n/2.zip"]
+            .map(|path| (PathBuf::from(path), Archive::Zip))
+            .to_vec();
+
+        let paths = unique_archives(archives, placed)
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
+
+        assert_eq!(paths, [Path::new("n/1.zip"), Path::new("n/2.zip")]);
+    }
+
+    #[test]
+    fn titles_separate_the_name_from_the_number() {
+        for (name, title) in [("X", "X 1"), ("Books & 2", "Books &amp; 2 1"), ("", "1")] {
+            let volume = Volume {
+                number: 1,
+                books: Vec::new(),
+                picked: None,
+            };
+
+            let info = config_info(&opts(&[]), name, &volume, &book("in", "Chapter 1", 1)).unwrap();
+            assert!(info.contains(&format!("<Title>{title}</Title>")), "{info}");
+        }
     }
 
     #[test]
