@@ -6,17 +6,9 @@ use std::path::Path;
 use std::process::Command;
 
 pub(crate) fn path(path: &Path) -> impl fmt::Display + '_ {
-    #[repr(transparent)]
-    struct Format(OsStr);
+    struct Format<'a>(&'a OsStr);
 
-    impl Format {
-        fn new(s: &OsStr) -> &Self {
-            // SAFETY: repr(transparent)
-            unsafe { &*(s as *const OsStr as *const Format) }
-        }
-    }
-
-    impl fmt::Display for Format {
+    impl fmt::Display for Format<'_> {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             for chunk in self.0.as_encoded_bytes().utf8_chunks() {
                 f.write_str(chunk.valid())?;
@@ -30,7 +22,7 @@ pub(crate) fn path(path: &Path) -> impl fmt::Display + '_ {
         }
     }
 
-    Format::new(path.as_os_str())
+    Format(path.as_os_str())
 }
 
 pub(crate) fn escape(s: &OsStr) -> Cow<'_, str> {
