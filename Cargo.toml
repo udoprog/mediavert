@@ -9,3 +9,11 @@ clap = { version = "4.6.10", features = ["derive", "unicode", "wrap_help"] }
 ignore = "0.4.35"
 relative-path = "2.1.0"
 zip = "9.10.0"
+
+# Full debug info makes builds several times larger. A backtrace still has its
+# lines in these crates, and function names elsewhere.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
