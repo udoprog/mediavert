@@ -3,6 +3,7 @@ use core::fmt;
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -92,7 +93,7 @@ impl Config {
                     .canonicalize()
                     .with_context(|| Message::Canonicalizing(walked.to_owned()))?;
 
-                if !walked_files.insert(canonical) {
+                if !walked_files.insert(canonical.clone()) {
                     continue;
                 }
 
@@ -247,7 +248,12 @@ impl Config {
                             continue;
                         }
 
-                        if tasks.db.as_file(&source)?.is_some_and(|p| p == to_path) {
+                        // A source might be a link to what is its destination.
+                        if let Source::File { file } = source
+                            && (is_same_entry(tasks.db.file(file)?, &to_path)
+                                || is_same_entry(&canonical, &to_path))
+                        {
+                            tasks.keep_files.insert(file);
                             continue;
                         }
 
@@ -278,6 +284,13 @@ impl Config {
                         let replaces = found && self.force;
 
                         if exists {
+                            // A symlink to the source needs it to stay.
+                            if let Source::File { file } = source
+                                && to_path.canonicalize().is_ok_and(|p| p == canonical)
+                            {
+                                tasks.keep_files.insert(file);
+                            }
+
                             tasks.already_exists.push(Exists {
                                 source: source.clone(),
                                 path: to_path.clone(),
@@ -346,6 +359,56 @@ fn is_under(path: &Path, base: &Path) -> bool {
         components.peek().is_some()
             && components.all(|c| matches!(c, std::path::Component::Normal(_)))
     })
+}
+
+/// Test if both paths name the same directory entry, however they are written.
+///
+/// Two hard links to the same file are different entries.
+pub(crate) fn is_same_entry(a: &Path, b: &Path) -> bool {
+    let (Some(a_name), Some(b_name)) = (a.file_name(), b.file_name()) else {
+        return false;
+    };
+
+    let b_dir = parent_dir(b);
+
+    if !is_same_file(parent_dir(a), b_dir) {
+        return false;
+    }
+
+    // If the filesystem ignores case, a name can exist without being listed.
+    a_name == b_name || (is_same_file(a, b) && !is_listed(b_dir, b_name))
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+#[cfg(unix)]
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) else {
+        return false;
+    };
+
+    a.dev() == b.dev() && a.ino() == b.ino()
+}
+
+#[cfg(not(unix))]
+fn is_same_file(a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (a.canonicalize(), b.canonicalize()) else {
+        return false;
+    };
+
+    a == b
+}
+
+/// Test if `dir` has an entry with exactly this name.
+fn is_listed(dir: &Path, name: &OsStr) -> bool {
+    fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| e.file_name() == name))
 }
 
 /// Normalise a path that might not exist yet, by canonicalising its deepest

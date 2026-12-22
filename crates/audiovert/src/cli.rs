@@ -14,7 +14,7 @@ use fanfare::{Data, Diagnostic, Exit, List, Scope, Text};
 
 use crate::bitrates::Bitrates;
 use crate::condition::{Condition, FromCondition, ToCondition};
-use crate::config::{Config, Db, Source, replace};
+use crate::config::{Config, Db, Source, is_same_entry, replace};
 use crate::error::{Context, Error, Message, Result};
 use crate::format::Format;
 use crate::meta::Meta;
@@ -39,8 +39,8 @@ pub struct Audiovert {
     /// If set, a source file is moved to the trash once all of the tasks
     /// reading it have succeeded. Directories below a searched path which this
     /// leaves empty are removed. Files inside of archives and files moved with
-    /// `--move` are not trashed. A destination which already exists counts as
-    /// success.
+    /// `--move` are not trashed, nor are files which are their own destination.
+    /// A destination which already exists counts as success.
     #[arg(short = 'r', long)]
     trash_source: bool,
     /// Conversion pairs to perform, like flac=mp3 which would mean converting
@@ -709,7 +709,10 @@ fn trash(scope: &Scope, config: &Config, tasks: &Tasks) -> Result<(usize, usize)
                 TaskKind::Transfer {
                     kind: TransferKind::Move
                 }
-            );
+            )
+            // Planning can't tell if the path to the destination goes through a
+            // directory which was yet to be made, like `new/../in`.
+            && !is_same_entry(tasks.db.file(file)?, &task.to_path);
 
         trashable
             .entry(file)
@@ -991,7 +994,7 @@ mod tests {
     use crate::format::Format;
     use crate::tasks::{Exists, PathError, Task, TaskKind, Tasks, TransferKind, Unsupported};
 
-    use super::{Audiovert, report, task_name, write};
+    use super::{Audiovert, report, run, task_name, write};
 
     fn config() -> Config {
         Config {
@@ -1328,6 +1331,169 @@ mod tests {
             assert_eq!(plan_and_write(&config, || {}), (0, 1));
             assert_eq!(dir.read("out/x.mp3"), "old");
             assert_eq!(dir.read("out/x.mp3.part"), "stale");
+        }
+    }
+
+    /// Converts to mp3 by writing "converted" in place of running ffmpeg.
+    fn run_all(mut config: Config) {
+        config.run_command = |command, _| write_output(command, ExitStatus::default());
+
+        let recorder = Recorder::new();
+
+        recorder
+            .step("running")
+            .run(|scope| run(scope, &config))
+            .unwrap();
+    }
+
+    #[test]
+    fn source_is_its_own_destination() {
+        let dir = Dir::new("in/x.mp3", "out/y.mp3");
+        fs::create_dir(dir.path("trash")).unwrap();
+
+        for to_dir in ["in", "out/../in"] {
+            for (force, r#move) in [(false, false), (true, false), (true, true)] {
+                let config = Config {
+                    force,
+                    r#move,
+                    to_dir: Some(dir.path(to_dir)),
+                    trash_source: true,
+                    trash: dir.path("trash"),
+                    ..dir.config()
+                };
+
+                assert_eq!(plan_and_write(&config, || {}), (0, 0), "{to_dir}");
+                run_all(config);
+                assert_eq!(dir.read("in/x.mp3"), "new");
+                assert_eq!(dir.list("in"), ["x.mp3"]);
+                assert!(dir.list("trash").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn source_is_kept_if_destination_path_is_made_by_the_run() {
+        let dir = Dir::new("in/x.mp3", "out/y.mp3");
+        fs::create_dir(dir.path("trash")).unwrap();
+
+        run_all(Config {
+            to_dir: Some(dir.path("new/../in")),
+            trash_source: true,
+            trash: dir.path("trash"),
+            ..dir.config()
+        });
+
+        assert_eq!(dir.read("in/x.mp3"), "new");
+        assert_eq!(dir.list("in"), ["x.mp3"]);
+        assert!(dir.list("trash").is_empty());
+    }
+
+    #[test]
+    fn same_rule_keeps_source_from_trash() {
+        for same in [false, true] {
+            let dir = Dir::new("in/x.flac", "out/y.mp3");
+            fs::create_dir(dir.path("trash")).unwrap();
+
+            let mut config = Config {
+                to_dir: None,
+                trash_source: true,
+                trash: dir.path("trash"),
+                ..dir.config()
+            };
+
+            if same {
+                config.conversion.push(Condition::Same);
+            }
+
+            run_all(config);
+            assert_eq!(dir.read("in/x.mp3"), "converted");
+
+            if same {
+                assert_eq!(dir.list("in"), ["x.flac", "x.mp3"]);
+                assert!(dir.list("trash").is_empty());
+            } else {
+                assert_eq!(dir.list("in"), ["x.mp3"]);
+                assert_eq!(dir.list("trash"), ["x.flac"]);
+            }
+        }
+    }
+
+    #[test]
+    fn hard_linked_destination_lets_source_be_trashed() {
+        let dir = Dir::new("in/x.mp3", "out/y.mp3");
+        fs::create_dir(dir.path("trash")).unwrap();
+        fs::hard_link(dir.path("in/x.mp3"), dir.path("out/x.mp3")).unwrap();
+
+        run_all(Config {
+            force: false,
+            trash_source: true,
+            trash: dir.path("trash"),
+            ..dir.config()
+        });
+
+        assert_eq!(dir.read("out/x.mp3"), "new");
+        assert!(dir.list("in").is_empty());
+        assert_eq!(dir.list("trash"), ["x.mp3"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_between_source_and_destination_are_kept() {
+        use std::os::unix::fs::symlink;
+
+        for (file, link) in [("in/x.mp3", "out/x.mp3"), ("out/x.mp3", "in/x.mp3")] {
+            let dir = Dir::new(file, "out/y.mp3");
+            fs::create_dir(dir.path("trash")).unwrap();
+            symlink(dir.path(file), dir.path(link)).unwrap();
+
+            for force in [false, true] {
+                // With `--force`, a link to the source is replaced by the file.
+                if force && link == "out/x.mp3" {
+                    continue;
+                }
+
+                run_all(Config {
+                    force,
+                    trash_source: true,
+                    trash: dir.path("trash"),
+                    ..dir.config()
+                });
+
+                assert_eq!(dir.read("in/x.mp3"), "new");
+                assert_eq!(dir.read("out/x.mp3"), "new");
+                assert!(dir.list("trash").is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn source_differs_from_destination_in_case() {
+        for force in [false, true] {
+            let dir = Dir::new("in/x.MP3", "out/y.mp3");
+            fs::create_dir(dir.path("trash")).unwrap();
+            let ignores_case = dir.path("in/x.mp3").exists();
+
+            if !ignores_case {
+                fs::hard_link(dir.path("in/x.MP3"), dir.path("in/x.mp3")).unwrap();
+            }
+
+            run_all(Config {
+                force,
+                to_dir: None,
+                trash_source: true,
+                trash: dir.path("trash"),
+                ..dir.config()
+            });
+
+            assert_eq!(dir.read("in/x.mp3"), "new");
+
+            if ignores_case {
+                assert_eq!(dir.list("in"), ["x.MP3"]);
+                assert!(dir.list("trash").is_empty());
+            } else {
+                assert_eq!(dir.list("in"), ["x.mp3"]);
+                assert_eq!(dir.list("trash"), ["x.MP3"]);
+            }
         }
     }
 

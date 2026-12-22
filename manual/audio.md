@@ -136,6 +136,9 @@ formats listed in `--bitrates` even when the source is already in that format.
   path left empty by trashing are removed automatically. The trash folder must
   be on the same filesystem as the sources. Files inside archives and files
   moved with `--move` are never trashed.
+* **Files already in place:** a source which is its own destination, such as
+  with `-c same` in place or `--to` naming the searched folder, is left as it
+  is. It is neither replaced by `--force` nor trashed.
 
 ## Output
 
