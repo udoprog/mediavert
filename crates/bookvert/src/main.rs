@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use fanfare::{App, Flags};
+use terrarium::{Filesystem, Real};
 
 const VERSION: &str = match option_env!("MEDIAVERT_VERSION") {
     Some(v) => v,
@@ -27,7 +28,8 @@ struct Opts {
 fn main() -> ExitCode {
     let opts = Opts::parse();
     let app = App::builder("bookvert").flags(opts.flags).start();
-    app.run(|scope| bookvert::cli::entry(scope, &opts.inner))
+    let fs = Filesystem::from(Real);
+    app.run(|scope| bookvert::cli::entry(scope, &fs, &opts.inner))
 }
 
 #[cfg(test)]

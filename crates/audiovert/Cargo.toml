@@ -23,3 +23,4 @@ lofty = "0.26.0"
 relative-path.workspace = true
 because = "0.2.3"
 fanfare = { version = "0.3.3", default-features = false, features = ["clap"] }
+terrarium = "0.10.1"

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use archive::Archive;
 use fanfare::{Diagnostic, Scope};
 use relative_path::{Component, RelativePath, RelativePathBuf};
+use terrarium::Filesystem;
 
 use crate::bitrates::Bitrates;
 use crate::cli::RunCommand;
@@ -34,6 +35,7 @@ pub(crate) struct Config {
     pub(crate) file_ops: FileOps,
     pub(crate) force: bool,
     pub(crate) forced_bitrates: HashSet<Format>,
+    pub(crate) fs: Filesystem,
     pub(crate) keep_going: bool,
     pub(crate) meta_dump_error: bool,
     pub(crate) meta_dump: bool,
@@ -227,6 +229,7 @@ impl Config {
                     });
 
                     let result = kind.enumerate(
+                        &self.fs,
                         walked,
                         &mut |path, _| {
                             sources.push(Source::Archive {
@@ -284,6 +287,7 @@ impl Config {
 
                     let id_parts = if self.needs_tags() {
                         match meta::Parts::from_path(
+                            &self.fs,
                             &source,
                             &tasks.db,
                             &mut meta_errors,
@@ -672,10 +676,10 @@ pub(crate) struct SourceArchive {
 
 impl SourceArchive {
     /// Get the contents of a file inside the archive.
-    pub(crate) fn contents(&self, path: &RelativePath) -> Result<Vec<u8>> {
+    pub(crate) fn contents(&self, fs: &Filesystem, path: &RelativePath) -> Result<Vec<u8>> {
         match self
             .kind
-            .contents(&self.path, path)
+            .contents(fs, &self.path, path)
             .with_context(|| Message::ReadingArchive(self.path.clone()))?
         {
             Some(contents) => Ok(contents),
@@ -684,11 +688,11 @@ impl SourceArchive {
     }
 
     /// Decode every entry with a supported audio extension in one pass.
-    fn read_audio(&self) -> Result<HashMap<RelativePathBuf, Vec<u8>>> {
+    fn read_audio(&self, fs: &Filesystem) -> Result<HashMap<RelativePathBuf, Vec<u8>>> {
         let mut entries = HashMap::new();
 
         self.kind
-            .read(&self.path, &mut |e| {
+            .read(fs, &self.path, &mut |e| {
                 let Some(path) = e.path() else {
                     return Ok(());
                 };
@@ -808,11 +812,16 @@ impl Db {
     }
 
     /// Get the contents of the source file.
-    pub(crate) fn archive_contents(&self, id: ArchiveId, path: &RelativePath) -> Result<Vec<u8>> {
+    pub(crate) fn archive_contents(
+        &self,
+        fs: &Filesystem,
+        id: ArchiveId,
+        path: &RelativePath,
+    ) -> Result<Vec<u8>> {
         let archive = self.archive(id)?;
 
         if archive.kind == Archive::Zip {
-            return archive.contents(path);
+            return archive.contents(fs, path);
         }
 
         let mut cache = self.cache.borrow_mut();
@@ -823,7 +832,7 @@ impl Db {
 
             *cache = Some(ArchiveCache {
                 archive: id,
-                entries: archive.read_audio().ok(),
+                entries: archive.read_audio(fs).ok(),
             });
         }
 
@@ -832,7 +841,7 @@ impl Db {
                 Some(contents) => Ok(contents.clone()),
                 None => Err(archive.not_found(path)),
             },
-            None => archive.contents(path),
+            None => archive.contents(fs, path),
         }
     }
 
@@ -939,6 +948,7 @@ impl Db {
     /// If the source is a symlink, this is done to the file it points at.
     pub(crate) fn link_to(
         &self,
+        fs: &Filesystem,
         file_ops: &FileOps,
         source: &Source,
         to: &Path,
@@ -954,7 +964,7 @@ impl Db {
         match (file_ops.hard_link)(&file, to) {
             Ok(()) => Ok(TransferKind::Link),
             Err(e) if is_link_unsupported(&e) => {
-                self.copy_to(file_ops, source, to)?;
+                self.copy_to(fs, file_ops, source, to)?;
                 Ok(TransferKind::Copy)
             }
             Err(e) => Err(e).context(Message::CreatingHardLink),
@@ -962,10 +972,16 @@ impl Db {
     }
 
     /// Copy the source to `to`.
-    pub(crate) fn copy_to(&self, file_ops: &FileOps, source: &Source, to: &Path) -> Result<()> {
+    pub(crate) fn copy_to(
+        &self,
+        fs: &Filesystem,
+        file_ops: &FileOps,
+        source: &Source,
+        to: &Path,
+    ) -> Result<()> {
         match source {
             Source::Archive { archive, path } => {
-                let contents = self.archive_contents(*archive, path)?;
+                let contents = self.archive_contents(fs, *archive, path)?;
                 let mut writer = File::create(to).context(Message::WritingFile)?;
 
                 (file_ops.copy)(&mut contents.as_slice(), &mut writer)

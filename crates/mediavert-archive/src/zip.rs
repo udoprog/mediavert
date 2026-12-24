@@ -1,8 +1,8 @@
-use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
 use relative_path::RelativePath;
+use terrarium_core::{File, Filesystem};
 use zip::ZipArchive;
 use zip::read::ZipFile;
 
@@ -12,10 +12,11 @@ use crate::{ArchiveMetadata, Entry};
 type Result<T> = core::result::Result<T, Error>;
 
 pub(super) fn enumerate(
+    fs: &Filesystem,
     archive_path: &Path,
     sources: &mut dyn FnMut(&str, ArchiveMetadata) -> Result<()>,
 ) -> Result<()> {
-    let reader = File::open(archive_path).map_err(Kind::Open)?;
+    let reader = fs.open(archive_path).map_err(Kind::Open)?;
     let mut archive = ZipArchive::new(reader).map_err(Kind::ZipOpen)?;
 
     for i in 0..archive.len() {
@@ -30,8 +31,12 @@ pub(super) fn enumerate(
     Ok(())
 }
 
-pub(super) fn contents(archive_path: &Path, path: &RelativePath) -> Result<Option<Vec<u8>>> {
-    let reader = File::open(archive_path).map_err(Kind::Open)?;
+pub(super) fn contents(
+    fs: &Filesystem,
+    archive_path: &Path,
+    path: &RelativePath,
+) -> Result<Option<Vec<u8>>> {
+    let reader = fs.open(archive_path).map_err(Kind::Open)?;
     let mut archive = ZipArchive::new(reader).map_err(Kind::ZipOpen)?;
 
     for i in 0..archive.len() {
@@ -51,6 +56,7 @@ pub(super) fn contents(archive_path: &Path, path: &RelativePath) -> Result<Optio
 }
 
 pub(super) fn read(
+    fs: &Filesystem,
     archive_path: &Path,
     reader: &mut dyn FnMut(&mut dyn Entry) -> Result<()>,
 ) -> Result<()> {
@@ -70,7 +76,7 @@ pub(super) fn read(
         }
     }
 
-    let file = File::open(archive_path).map_err(Kind::Open)?;
+    let file = fs.open(archive_path).map_err(Kind::Open)?;
     let mut archive = ZipArchive::new(file).map_err(Kind::ZipOpen)?;
 
     for i in 0..archive.len() {

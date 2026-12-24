@@ -1,9 +1,9 @@
-use std::fs::File;
 use std::io;
 use std::path::Path;
 
 use relative_path::RelativePath;
 use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Password};
+use terrarium_core::Filesystem;
 
 use crate::error::{Error, Kind};
 use crate::{ArchiveMetadata, Entry};
@@ -11,10 +11,11 @@ use crate::{ArchiveMetadata, Entry};
 type Result<T> = core::result::Result<T, Error>;
 
 pub(super) fn enumerate(
+    fs: &Filesystem,
     archive_path: &Path,
     sources: &mut dyn FnMut(&str, ArchiveMetadata) -> Result<()>,
 ) -> Result<()> {
-    let mut file = File::open(archive_path).map_err(Kind::Open)?;
+    let mut file = fs.open(archive_path).map_err(Kind::Open)?;
     let password = sevenz_rust2::Password::empty();
 
     let archive = Archive::read(&mut file, &password).map_err(Kind::SevenZipRead)?;
@@ -34,8 +35,12 @@ pub(super) fn enumerate(
     Ok(())
 }
 
-pub(super) fn contents(archive_path: &Path, path: &RelativePath) -> Result<Option<Vec<u8>>> {
-    let mut file = File::open(archive_path).map_err(Kind::Open)?;
+pub(super) fn contents(
+    fs: &Filesystem,
+    archive_path: &Path,
+    path: &RelativePath,
+) -> Result<Option<Vec<u8>>> {
+    let mut file = fs.open(archive_path).map_err(Kind::Open)?;
     let password = Password::empty();
 
     let archive = Archive::read(&mut file, &password).map_err(Kind::SevenZipRead)?;
@@ -74,6 +79,7 @@ pub(super) fn contents(archive_path: &Path, path: &RelativePath) -> Result<Optio
 }
 
 pub(super) fn read(
+    fs: &Filesystem,
     archive_path: &Path,
     r: &mut dyn FnMut(&mut dyn Entry) -> Result<()>,
 ) -> Result<()> {
@@ -95,7 +101,7 @@ pub(super) fn read(
         }
     }
 
-    let mut file = File::open(archive_path).map_err(Kind::Open)?;
+    let mut file = fs.open(archive_path).map_err(Kind::Open)?;
     let password = Password::empty();
 
     let archive = Archive::read(&mut file, &password).map_err(Kind::SevenZipRead)?;

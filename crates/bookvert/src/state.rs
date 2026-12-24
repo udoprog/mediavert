@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use archive::{Archive, Entry, ReaderEntry};
 use relative_path::RelativePathBuf;
+use terrarium::Filesystem;
 
 use crate::error::{Context, Message, Result};
 
@@ -115,6 +116,7 @@ impl Book {
     /// Get the raw contents of a page.
     pub fn read(
         &self,
+        fs: &Filesystem,
         r: &mut dyn FnMut(&mut dyn Entry) -> Result<(), archive::Error>,
     ) -> Result<()> {
         match &self.source.kind {
@@ -135,7 +137,7 @@ impl Book {
                 Ok(())
             }
             BookSourceType::Archive(archive) => archive
-                .read(&self.source.path, r)
+                .read(fs, &self.source.path, r)
                 .with_context(|| Message::ReadingPages(self.source.path.clone())),
         }
     }

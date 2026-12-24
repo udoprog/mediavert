@@ -87,6 +87,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use fanfare::{App, Flags};
+use terrarium::{Filesystem, Real};
 
 #[derive(Subcommand)]
 enum Command {
@@ -118,11 +119,14 @@ fn main() -> ExitCode {
     }
 
     let app = App::builder("mediavert").flags(flags).start();
+    let fs = Filesystem::from(Real);
 
     app.run(|scope| match &opts.command {
-        Command::Books(books) => bookvert::cli::entry(scope, books).map_err(Box::<dyn Error>::from),
+        Command::Books(books) => {
+            bookvert::cli::entry(scope, &fs, books).map_err(Box::<dyn Error>::from)
+        }
         Command::Audio(audio) => {
-            audiovert::cli::entry(scope, audio).map_err(Box::<dyn Error>::from)
+            audiovert::cli::entry(scope, &fs, audio).map_err(Box::<dyn Error>::from)
         }
     })
 }

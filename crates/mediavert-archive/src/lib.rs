@@ -20,6 +20,7 @@ use core::fmt;
 use std::path::Path;
 
 use relative_path::RelativePath;
+use terrarium_core::Filesystem;
 
 pub use self::entry::{Entry, ReaderEntry};
 pub use self::error::Error;
@@ -64,8 +65,11 @@ impl Archive {
     ///
     /// Entries whose name could escape the directory they are extracted to
     /// (see [`is_safe`]) are passed to `skipped` instead of `sources`.
+    ///
+    /// A rar archive is always read from the real disk, whatever `fs` is.
     pub fn enumerate(
         &self,
+        fs: &Filesystem,
         path: &Path,
         sources: &mut dyn FnMut(&RelativePath, ArchiveMetadata) -> Result<()>,
         skipped: &mut dyn FnMut(&str),
@@ -81,23 +85,30 @@ impl Archive {
 
         let result = match self {
             Self::Rar => self::rar::enumerate(path, &mut filter),
-            Self::Zip => self::zip::enumerate(path, &mut filter),
-            Self::_7z => self::_7z::enumerate(path, &mut filter),
+            Self::Zip => self::zip::enumerate(fs, path, &mut filter),
+            Self::_7z => self::_7z::enumerate(fs, path, &mut filter),
         };
 
         result.map_err(|e| e.with_path(path))
     }
 
     /// Extract the contents of a file inside the archive.
-    pub fn contents(&self, archive_path: &Path, path: &RelativePath) -> Result<Option<Vec<u8>>> {
+    ///
+    /// A rar archive is always read from the real disk, whatever `fs` is.
+    pub fn contents(
+        &self,
+        fs: &Filesystem,
+        archive_path: &Path,
+        path: &RelativePath,
+    ) -> Result<Option<Vec<u8>>> {
         if !is_safe(path.as_str()) {
             return Ok(None);
         }
 
         let result = match self {
             Archive::Rar => self::rar::contents(archive_path, path),
-            Archive::Zip => self::zip::contents(archive_path, path),
-            Archive::_7z => self::_7z::contents(archive_path, path),
+            Archive::Zip => self::zip::contents(fs, archive_path, path),
+            Archive::_7z => self::_7z::contents(fs, archive_path, path),
         };
 
         result.map_err(|e| e.with_path(archive_path))
@@ -106,8 +117,11 @@ impl Archive {
     /// Read every entry of the archive.
     ///
     /// Entries with an unsafe name (see [`is_safe`]) have no path.
+    ///
+    /// A rar archive is always read from the real disk, whatever `fs` is.
     pub fn read(
         &self,
+        fs: &Filesystem,
         archive_path: &Path,
         reader: &mut dyn FnMut(&mut dyn Entry) -> Result<()>,
     ) -> Result<()> {
@@ -127,8 +141,8 @@ impl Archive {
 
         let result = match self {
             Archive::Rar => self::rar::read(archive_path, reader),
-            Archive::Zip => self::zip::read(archive_path, reader),
-            Archive::_7z => self::_7z::read(archive_path, reader),
+            Archive::Zip => self::zip::read(fs, archive_path, reader),
+            Archive::_7z => self::_7z::read(fs, archive_path, reader),
         };
 
         result.map_err(|e| e.with_path(archive_path))
@@ -166,7 +180,113 @@ impl fmt::Display for Archive {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Cursor, ErrorKind, Write};
+    use std::path::Path;
+
+    use relative_path::{RelativePath, RelativePathBuf};
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+    use terrarium::Memory;
+    use terrarium_core::Filesystem;
+    use zip::ZipWriter;
+    use zip::write::SimpleFileOptions;
+
     use super::{Archive, is_safe};
+
+    const ENTRIES: [(&str, &str); 3] =
+        [("a.txt", "first"), ("../b.txt", "bad"), ("c/d.txt", "last")];
+
+    fn zip() -> Vec<u8> {
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+
+        for (name, contents) in ENTRIES {
+            w.start_file(name, SimpleFileOptions::default()).unwrap();
+            w.write_all(contents.as_bytes()).unwrap();
+        }
+
+        w.finish().unwrap().into_inner()
+    }
+
+    fn sevenz() -> Vec<u8> {
+        let mut w = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+
+        for (name, contents) in ENTRIES {
+            w.push_archive_entry(ArchiveEntry::new_file(name), Some(contents.as_bytes()))
+                .unwrap();
+        }
+
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn reads_through_the_filesystem() {
+        let memory = Memory::new();
+        memory.put("/in.zip", &zip()).unwrap();
+        memory.put("/in.7z", &sevenz()).unwrap();
+        let fs = Filesystem::from(memory);
+
+        for (archive, path) in [(Archive::Zip, "/in.zip"), (Archive::_7z, "/in.7z")] {
+            let path = Path::new(path);
+            let mut found = Vec::new();
+            let mut skipped = Vec::new();
+
+            archive
+                .enumerate(
+                    &fs,
+                    path,
+                    &mut |name, m| {
+                        found.push((name.to_owned(), m.size));
+                        Ok(())
+                    },
+                    &mut |name| skipped.push(name.to_owned()),
+                )
+                .unwrap();
+
+            let expected = [("a.txt", 5), ("c/d.txt", 4)];
+            let expected = expected.map(|(name, size)| (RelativePathBuf::from(name), size));
+            assert_eq!(found, expected, "{archive}");
+            assert_eq!(skipped, ["../b.txt"], "{archive}");
+
+            let contents = |name| {
+                archive
+                    .contents(&fs, path, RelativePath::new(name))
+                    .unwrap()
+            };
+            assert_eq!(contents("a.txt").as_deref(), Some(&b"first"[..]));
+            assert_eq!(contents("../b.txt"), None);
+            assert_eq!(contents("missing.txt"), None);
+
+            let mut read = Vec::new();
+
+            archive
+                .read(&fs, path, &mut |e| {
+                    let name = e.path().map(RelativePath::to_owned);
+                    let mut contents = Vec::new();
+                    e.read_to_end(&mut contents)?;
+                    read.push((name, contents));
+                    Ok(())
+                })
+                .unwrap();
+
+            let first = (Some(RelativePathBuf::from("a.txt")), b"first".to_vec());
+            assert_eq!(read[0], first, "{archive}");
+            assert_eq!(read[1], (None, b"bad".to_vec()), "{archive}");
+        }
+    }
+
+    #[test]
+    fn missing_archive_is_named() {
+        let fs = Filesystem::from(Memory::new());
+
+        for (archive, path) in [(Archive::Zip, "/in.zip"), (Archive::_7z, "/in.7z")] {
+            let path = Path::new(path);
+            let error = archive.read(&fs, path, &mut |_| Ok(())).unwrap_err();
+            assert_eq!(error.path(), Some(path));
+
+            let source = std::error::Error::source(&error).unwrap();
+            let source = source.downcast_ref::<std::io::Error>().unwrap();
+            assert_eq!(source.kind(), ErrorKind::NotFound);
+        }
+    }
 
     #[test]
     fn from_ext() {

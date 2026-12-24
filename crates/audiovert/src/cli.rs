@@ -11,6 +11,7 @@ use std::thread;
 
 use clap::Parser;
 use fanfare::{Data, Diagnostic, Exit, List, Scope, Text};
+use terrarium::Filesystem;
 
 use crate::bitrates::Bitrates;
 use crate::condition::{Condition, FromCondition, ToCondition};
@@ -150,7 +151,7 @@ fn parse_part_ext(ext: &str) -> Result<String, &'static str> {
 /// Entry for `audiovert`, reporting what it does to `scope`.
 ///
 /// See [`crate`] documentation.
-pub fn entry(scope: &Scope, opts: &Audiovert) -> Result<()> {
+pub fn entry(scope: &Scope, fs: &Filesystem, opts: &Audiovert) -> Result<()> {
     // Collection of bitrates.
     let mut bitrates = Bitrates::default();
 
@@ -214,6 +215,7 @@ pub fn entry(scope: &Scope, opts: &Audiovert) -> Result<()> {
         file_ops: FileOps::default(),
         force: opts.force,
         forced_bitrates,
+        fs: fs.clone(),
         keep_going: opts.keep_going,
         meta_dump_error: opts.meta_dump_error,
         meta_dump: opts.meta_dump,
@@ -498,8 +500,12 @@ fn run_task(
                     }
 
                     match kind {
-                        TransferKind::Link | TransferKind::Move => db.link_to(ops, from, part_path),
-                        TransferKind::Copy => db.copy_to(ops, from, part_path).map(|()| kind),
+                        TransferKind::Link | TransferKind::Move => {
+                            db.link_to(&config.fs, ops, from, part_path)
+                        }
+                        TransferKind::Copy => {
+                            db.copy_to(&config.fs, ops, from, part_path).map(|()| kind)
+                        }
                     }
                 })?;
 
@@ -588,7 +594,7 @@ fn convert(
             None => step.skip("no tags"),
         }
     } else if to == Format::Ogg && !config.dry_run {
-        add_cover(scope, db, meta, task, to)?;
+        add_cover(scope, config, db, meta, task, to)?;
     }
 
     Ok(())
@@ -597,6 +603,7 @@ fn convert(
 /// Copies the cover, which ffmpeg can only write to ogg as a video.
 fn add_cover(
     scope: &Scope,
+    config: &Config,
     db: &Db,
     meta: &HashMap<Source, Meta>,
     task: &Task,
@@ -606,7 +613,7 @@ fn add_cover(
 
     let meta = match meta.get(&task.source) {
         Some(meta) => meta,
-        None => match Meta::read(&task.source, db) {
+        None => match Meta::read(&config.fs, &task.source, db) {
             Ok(meta) => {
                 read = meta;
                 &read
@@ -649,7 +656,7 @@ fn ffmpeg(
 
     let contents = match source {
         Source::Archive { archive, path } => Some(
-            db.archive_contents(*archive, path)
+            db.archive_contents(&config.fs, *archive, path)
                 .context(Message::ReadingSourceContents)?,
         ),
         Source::File { .. } => None,
@@ -1147,6 +1154,7 @@ mod tests {
     use clap::Parser;
     use fanfare::Severity;
     use fanfare::testing::{Outcome, Recorder};
+    use terrarium::{Filesystem, Real};
 
     use crate::bitrates::Bitrates;
     use crate::condition::{Condition, FromCondition, ToCondition};
@@ -1167,6 +1175,7 @@ mod tests {
             file_ops: FileOps::default(),
             force: false,
             forced_bitrates: Default::default(),
+            fs: Filesystem::from(Real),
             keep_going: false,
             meta_dump_error: false,
             meta_dump: false,

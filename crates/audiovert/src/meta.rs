@@ -10,6 +10,7 @@ use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
 use lofty::picture::Picture;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
+use terrarium::Filesystem;
 
 use crate::config::{Db, Source};
 use crate::error::{Context, Message, Result};
@@ -27,12 +28,13 @@ pub(crate) struct Parts {
 
 impl Parts {
     pub(crate) fn from_path(
+        fs: &Filesystem,
         source: &Source,
         db: &Db,
         errors: &mut Vec<String>,
         tagged: &mut Option<Meta>,
     ) -> Result<Option<Self>> {
-        let meta = tagged.insert(Meta::read(source, db)?);
+        let meta = tagged.insert(Meta::read(fs, source, db)?);
 
         let tags = by_preference(meta.file.tags(), meta.file.primary_tag_type());
 
@@ -384,7 +386,7 @@ pub(super) struct Meta {
 }
 
 impl Meta {
-    pub(crate) fn read(source: &Source, db: &Db) -> Result<Self> {
+    pub(crate) fn read(fs: &Filesystem, source: &Source, db: &Db) -> Result<Self> {
         let file = match source {
             Source::File { file } => {
                 let path = db.file(*file)?;
@@ -392,7 +394,7 @@ impl Meta {
                     .with_context(|| Message::ReadingAudio(path.to_path_buf()))?
             }
             Source::Archive { archive, path } => {
-                let contents = db.archive_contents(*archive, path)?;
+                let contents = db.archive_contents(fs, *archive, path)?;
                 let mut probe = Probe::new(Cursor::new(contents));
 
                 if let Some(file_type) = db.ext(source)?.and_then(FileType::from_ext) {

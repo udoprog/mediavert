@@ -20,6 +20,7 @@ use ignore::WalkBuilder;
 use language_tags::LanguageTag;
 use regex::Regex;
 use relative_path::RelativePathBuf;
+use terrarium::Filesystem;
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -620,7 +621,7 @@ impl fmt::Display for BookLocation {
 }
 
 /// Runs bookvert, reporting what it does to `scope`.
-pub fn entry(scope: &Scope, opts: &Bookvert) -> Result<()> {
+pub fn entry(scope: &Scope, fs: &Filesystem, opts: &Bookvert) -> Result<()> {
     let mut picker = Picker::default();
 
     for pat in &opts.pick {
@@ -632,7 +633,7 @@ pub fn entry(scope: &Scope, opts: &Bookvert) -> Result<()> {
     let mut unreadable = Unreadable::default();
 
     let step = scope.step("scanning");
-    let books = scan(&step, &opts.path, opts.out.as_deref(), &mut unreadable);
+    let books = scan(&step, fs, &opts.path, opts.out.as_deref(), &mut unreadable);
     step.ok();
 
     let unreadable = unreadable.places.len();
@@ -651,7 +652,7 @@ pub fn entry(scope: &Scope, opts: &Bookvert) -> Result<()> {
         .run(|scope| pick(scope, opts, &mut state))?;
 
     let volume_name = state.name.as_deref().context(Message::MissingVolumeName)?;
-    let failed = write_volumes(scope, opts, &state, volume_name)?;
+    let failed = write_volumes(scope, fs, opts, &state, volume_name)?;
     outcome(failed, unreadable)
 }
 
@@ -756,6 +757,7 @@ struct Image<'a> {
 /// leaving out the output directory `out` if it is given and below them.
 fn scan(
     scope: &Scope,
+    fs: &Filesystem,
     paths: &[PathBuf],
     out: Option<&Path>,
     unreadable: &mut Unreadable,
@@ -872,7 +874,7 @@ fn scan(
         // A broken archive fails its own step, and the others are still read.
         let result = scope
             .step(format_args!("reading {}", archive_path.display()))
-            .run(|scope| read_archive(scope, &archive_path, archive, &mut books));
+            .run(|scope| read_archive(scope, fs, &archive_path, archive, &mut books));
 
         if result.is_err() {
             unreadable.insert(&archive_path);
@@ -1110,6 +1112,7 @@ fn directory_book(
 /// Adds the books inside of an archive to `books`.
 fn read_archive(
     scope: &Scope,
+    fs: &Filesystem,
     archive_path: &Path,
     archive: Archive,
     books: &mut BTreeMap<BookLocation, Book>,
@@ -1118,6 +1121,7 @@ fn read_archive(
     let mut skipped = Vec::new();
 
     let result = archive.enumerate(
+        fs,
         archive_path,
         &mut |path, m| {
             if let Some(ext) = path.extension().and_then(as_ext) {
@@ -1534,6 +1538,7 @@ fn check_picks(scope: &Scope, state: &State) -> bool {
 /// many failed.
 fn write_volumes(
     scope: &Scope,
+    fs: &Filesystem,
     opts: &Bookvert,
     state: &State,
     volume_name: &str,
@@ -1592,7 +1597,7 @@ fn write_volumes(
                     }));
                 }
 
-                write_volume(scope, opts, volume_name, volume, book, &file_name)
+                write_volume(scope, fs, opts, volume_name, volume, book, &file_name)
             })
             .is_err()
         {
@@ -1606,6 +1611,7 @@ fn write_volumes(
 /// Writes `book` as the .cbz archive `file_name` in the output directory.
 fn write_volume(
     scope: &Scope,
+    fs: &Filesystem,
     opts: &Bookvert,
     volume_name: &str,
     volume: &Volume,
@@ -1633,7 +1639,7 @@ fn write_volume(
     let mut part = None;
 
     if opts.dry_run {
-        let (sink, m) = write_book(CountingSink::default(), &comic_info, book)?;
+        let (sink, m) = write_book(CountingSink::default(), &comic_info, fs, book)?;
         missing = m;
         size = sink.len;
     } else {
@@ -1643,7 +1649,7 @@ fn write_volume(
         }
 
         let p = PartFile::create(&target)?;
-        let (w, m) = write_book(BufWriter::new(&p.file), &comic_info, book)
+        let (w, m) = write_book(BufWriter::new(&p.file), &comic_info, fs, book)
             .with_context(|| Message::WritingFile(p.path.clone()))?;
         w.into_inner()
             .map_err(|e| e.into_error())
@@ -1696,13 +1702,18 @@ fn plural(count: usize, word: &str) -> Cow<'_, str> {
 
 /// Write a book as a .cbz archive into `out`, returning the writer and any
 /// pages which were not found in the source.
-fn write_book<'a, W>(out: W, comic_info: &str, book: &'a Book) -> Result<(W, Vec<&'a Page>)>
+fn write_book<'a, W>(
+    out: W,
+    comic_info: &str,
+    fs: &Filesystem,
+    book: &'a Book,
+) -> Result<(W, Vec<&'a Page>)>
 where
     W: Write + Seek,
 {
     let mut w = ZipWriter::new(out);
 
-    match write_entries(&mut w, comic_info, book) {
+    match write_entries(&mut w, comic_info, fs, book) {
         Ok(missing) => Ok((w.finish().context(Message::FinishingArchive)?, missing)),
         Err(e) => {
             // Dropping the writer would finalize the archive and print any
@@ -1716,6 +1727,7 @@ where
 fn write_entries<'a, W>(
     w: &mut ZipWriter<W>,
     comic_info: &str,
+    fs: &Filesystem,
     book: &'a Book,
 ) -> Result<Vec<&'a Page>>
 where
@@ -1743,7 +1755,7 @@ where
     let mut err = None::<ZipError>;
     let mut contents = Vec::new();
 
-    book.read(&mut |e| {
+    book.read(fs, &mut |e| {
         if err.is_some() {
             return Ok(());
         }
@@ -2036,12 +2048,17 @@ mod tests {
     use fanfare::Severity;
     use fanfare::testing::{Outcome, Recorder};
     use relative_path::RelativePathBuf;
+    use terrarium::{Filesystem, Real};
 
     use super::{
         Book, BookLocation, BookSource, BookSourceType, Bookvert, Image, Page, PageMetadata, Pat,
         Picker, State, Unreadable, Volume, archive_books, check_picks, config_info, directory_book,
         directory_books, entry, group_books, natural_cmp, outcome, unique_archives, write_volumes,
     };
+
+    fn real() -> Filesystem {
+        Filesystem::from(Real)
+    }
 
     fn book(dir: &str, name: &str, pages: usize) -> Book {
         let (number, numbers) = super::volume_number(name);
@@ -2205,7 +2222,7 @@ mod tests {
 
         let opts = opts(&["--dry-run", "--out", "out"]);
         let recorder = Recorder::new();
-        let result = write_volumes(&recorder, &opts, &state, "../escape");
+        let result = write_volumes(&recorder, &real(), &opts, &state, "../escape");
         let described = recorder.end();
 
         assert_eq!(result.unwrap(), 1);
@@ -2726,7 +2743,9 @@ mod tests {
             ]);
 
             let recorder = Recorder::new();
-            let error = entry(&recorder, &opts).err().map(|e| e.to_string());
+            let error = entry(&recorder, &real(), &opts)
+                .err()
+                .map(|e| e.to_string());
 
             let diagnostics = recorder
                 .end()
@@ -2842,7 +2861,7 @@ mod tests {
         opts.path = paths.iter().map(|path| dir.path(path)).collect();
 
         let recorder = Recorder::new();
-        entry(&recorder, &opts).unwrap();
+        entry(&recorder, &real(), &opts).unwrap();
         let described = recorder.end();
         described.notes().into_iter().map(str::to_owned).collect()
     }
@@ -2890,7 +2909,7 @@ mod tests {
             opts.path = vec![dir.path("in")];
 
             let recorder = Recorder::new();
-            entry(&recorder, &opts).unwrap();
+            entry(&recorder, &real(), &opts).unwrap();
             let described = recorder.end();
 
             let task = described.group("writing").task("X 001.cbz");
@@ -2936,7 +2955,7 @@ mod tests {
             opts.out = Some(dir.path("in"));
 
             let recorder = Recorder::new();
-            let count = write_volumes(&recorder, &opts, &state, "X");
+            let count = write_volumes(&recorder, &real(), &opts, &state, "X");
             let described = recorder.end();
             assert_eq!(count.unwrap(), failed);
 
@@ -2976,7 +2995,13 @@ mod tests {
 
             let recorder = Recorder::new();
             let mut unreadable = Unreadable::default();
-            super::scan(&recorder, &paths, opts.out.as_deref(), &mut unreadable);
+            super::scan(
+                &recorder,
+                &real(),
+                &paths,
+                opts.out.as_deref(),
+                &mut unreadable,
+            );
             let described = recorder.end();
 
             let notes = described.notes();

@@ -8,6 +8,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use fanfare::{App, Flags};
+use terrarium::{Filesystem, Real};
 
 const VERSION: &str = match option_env!("MEDIAVERT_VERSION") {
     Some(v) => v,
@@ -29,7 +30,8 @@ fn main() -> ExitCode {
     let mut flags = opts.flags;
     flags.verbose |= opts.inner.is_dry_run();
     let app = App::builder("audiovert").flags(flags).start();
-    app.run(|scope| audiovert::cli::entry(scope, &opts.inner))
+    let fs = Filesystem::from(Real);
+    app.run(|scope| audiovert::cli::entry(scope, &fs, &opts.inner))
 }
 
 #[cfg(test)]
