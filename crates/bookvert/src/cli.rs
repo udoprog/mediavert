@@ -1,5 +1,4 @@
 use core::cmp::Ordering;
-use core::error::Error as _;
 use core::fmt::{self, Write as _};
 use core::mem;
 use core::str::FromStr;
@@ -14,9 +13,9 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
 use archive::Archive;
+use archive::walk::Walk;
 use clap::Parser;
 use fanfare::{Diagnostic, List, Scope, Text};
-use ignore::WalkBuilder;
 use language_tags::LanguageTag;
 use regex::Regex;
 use relative_path::RelativePathBuf;
@@ -721,30 +720,6 @@ fn output_below(from_path: &Path, paths: &[PathBuf], out: &Path) -> Option<PathB
     Some(from_path.join(below))
 }
 
-/// The path which walking failed at, and the cause without that path.
-fn walk_error(e: &ignore::Error) -> (Option<&Path>, String) {
-    let mut e = e;
-    let mut at = None;
-
-    loop {
-        e = match e {
-            ignore::Error::WithPath { path, err } => {
-                at = Some(path.as_path());
-                err
-            }
-            ignore::Error::WithDepth { err, .. } => err,
-            _ => break,
-        };
-    }
-
-    let cause = match e.io_error().and_then(|e| e.source()) {
-        Some(cause) => cause.to_string(),
-        None => e.to_string(),
-    };
-
-    (at, cause)
-}
-
 /// An image which was found through the path `input`.
 struct Image<'a> {
     input: &'a Path,
@@ -783,31 +758,22 @@ fn scan(
             noted = true;
         }
 
-        let walk = WalkBuilder::new(from_path)
-            .filter_entry(move |entry| pruned.as_deref() != Some(entry.path()))
-            .ignore(false)
-            .git_ignore(false)
-            .git_global(false)
-            .git_exclude(false)
-            .parents(false)
-            .build();
+        let walk = Walk::new(fs, from_path, |entry| {
+            pruned.as_deref() == Some(entry.path())
+        });
 
         for p in walk {
             let entry = match p {
                 Ok(entry) => entry,
                 Err(e) => {
-                    let (path, cause) = walk_error(&e);
-                    let path = path.unwrap_or(from_path);
-                    unreadable.report(scope, path, format_args!("Cannot read: {cause}"));
+                    let message = format_args!("Cannot read: {}", e.io_error());
+                    unreadable.report(scope, e.path(), message);
                     continue;
                 }
             };
 
-            let Some(ty) = entry.file_type() else {
-                continue;
-            };
-
-            let is_link = entry.path_is_symlink();
+            let ty = entry.file_type();
+            let is_link = entry.is_symlink();
 
             if ty.is_symlink() && entry.depth() > 0 {
                 match fs::metadata(entry.path()) {

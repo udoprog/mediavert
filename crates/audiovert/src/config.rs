@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use archive::Archive;
+use archive::walk::Walk;
 use fanfare::{Diagnostic, Scope};
 use relative_path::{Component, RelativePath, RelativePathBuf};
 use terrarium::Filesystem;
@@ -156,23 +157,16 @@ impl Config {
                 }
             }
 
-            let walk = ignore::WalkBuilder::new(walk_path)
-                .filter_entry(move |entry| !pruned.iter().any(|path| path == entry.path()))
-                .ignore(false)
-                .git_ignore(false)
-                .git_global(false)
-                .git_exclude(false)
-                .parents(false)
-                .build();
+            let walk = Walk::new(&self.fs, walk_path, |entry| {
+                pruned.iter().any(|path| path == entry.path())
+            });
 
             for f in walk {
                 let entry = match f {
                     Ok(entry) => entry,
                     Err(e) => {
-                        let (path, cause) = walk_error(&e);
-                        let path = path.unwrap_or(walk_path);
-                        let message = format_args!("Cannot read: {cause}");
-                        tasks.unreadable.push(Unreadable::new(path, message));
+                        let message = format_args!("Cannot read: {}", e.io_error());
+                        tasks.unreadable.push(Unreadable::new(e.path(), message));
                         continue;
                     }
                 };
@@ -180,7 +174,7 @@ impl Config {
                 let walked = entry.path();
                 scope.activity(shell::path(walked));
 
-                let is_link = entry.depth() > 0 && entry.path_is_symlink();
+                let is_link = entry.depth() > 0 && entry.is_symlink();
 
                 let metadata = match fs::metadata(walked) {
                     Ok(metadata) => metadata,
@@ -492,30 +486,6 @@ impl Config {
 
         Ok(())
     }
-}
-
-/// The path which walking failed at, and the cause without that path.
-fn walk_error(e: &ignore::Error) -> (Option<&Path>, String) {
-    let mut e = e;
-    let mut at = None;
-
-    loop {
-        e = match e {
-            ignore::Error::WithPath { path, err } => {
-                at = Some(path.as_path());
-                err
-            }
-            ignore::Error::WithDepth { err, .. } => err,
-            _ => break,
-        };
-    }
-
-    let cause = match e.io_error().and_then(|e| e.source()) {
-        Some(cause) => cause.to_string(),
-        None => e.to_string(),
-    };
-
-    (at, cause)
 }
 
 /// Fail if `to` exists, unless `force` allows for replacing it.

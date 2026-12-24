@@ -17,7 +17,6 @@ workspace = true
 [dependencies]
 archive.workspace = true
 clap.workspace = true
-ignore.workspace = true
 jiff = "1.1.1"
 lofty = "0.26.0"
 relative-path.workspace = true

@@ -13,6 +13,7 @@ mod _7z;
 mod entry;
 mod error;
 mod rar;
+pub mod walk;
 mod zip;
 
 use core::fmt;
