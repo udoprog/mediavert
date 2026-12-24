@@ -2418,6 +2418,10 @@ mod tests {
     /// The unrar library opens the path itself, so the archive also has to be on
     /// the real disk.
     #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "the unrar library only reads from the real disk"
+    )]
     fn broken_rar_archive_is_an_error_for_that_archive() {
         let path = env::temp_dir().join(format!("audiovert-test-{}.rar", process::id()));
 
