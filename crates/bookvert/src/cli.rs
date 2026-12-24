@@ -1628,7 +1628,8 @@ fn write_volume(
         }
 
         let p = PartFile::create(fs, &target)?;
-        let (w, m) = write_book(BufWriter::new(&p.file), &comic_info, fs, book)
+        let out = BufWriter::new(StickyWriter::new(&p.file));
+        let (w, m) = write_book(out, &comic_info, fs, book)
             .with_context(|| Message::WritingFile(p.path.clone()))?;
         w.into_inner()
             .map_err(|e| e.into_error())
@@ -1804,6 +1805,61 @@ impl Seek for CountingSink {
 
         self.pos = pos.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
         Ok(self.pos)
+    }
+}
+
+/// A writer which keeps failing once a write, seek or flush has failed.
+///
+/// Finishing an archive drops the zip writer if it fails, which finalizes it
+/// again from the wrong position. Should writing work by then, zip trips a
+/// debug assertion.
+struct StickyWriter<W> {
+    inner: W,
+    failed: Option<io::ErrorKind>,
+}
+
+impl<W> StickyWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            failed: None,
+        }
+    }
+
+    fn run<T>(&mut self, f: impl FnOnce(&mut W) -> io::Result<T>) -> io::Result<T> {
+        if let Some(kind) = self.failed {
+            return Err(io::Error::from(kind));
+        }
+
+        f(&mut self.inner).inspect_err(|e| {
+            // An interrupted call is retried by the caller, so latching it
+            // would make that loop forever.
+            if e.kind() != io::ErrorKind::Interrupted {
+                self.failed = Some(e.kind());
+            }
+        })
+    }
+}
+
+impl<W> Write for StickyWriter<W>
+where
+    W: Write,
+{
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.run(|w| w.write(buf))
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.run(W::flush)
+    }
+}
+
+impl<W> Seek for StickyWriter<W>
+where
+    W: Seek,
+{
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.run(|w| w.seek(pos))
     }
 }
 
@@ -2815,17 +2871,17 @@ mod tests {
             Some(task.error().unwrap().to_owned())
         };
 
-        // The first change is to make the output directory, which is there.
-        let created = fail(1).unwrap();
+        // Every change a book takes, from the first to the last one. Change 0
+        // makes the output directory, which is there, so it can't fail a book.
+        let errors = (1..).map_while(fail).collect::<Vec<_>>();
+
+        let created = &errors[0];
         assert!(created.starts_with("Failed to create file"), "{created}");
 
-        let written = fail(2).unwrap();
+        let written = &errors[1];
         assert!(written.starts_with("Failed to write file"), "{written}");
 
-        // The last change. Some of those before it are made while the archive
-        // is finished, where zip has a debug assertion which fails if writing
-        // works again after an error.
-        let renamed = (3..100).rev().find_map(fail).unwrap();
+        let renamed = errors.last().unwrap();
         assert!(renamed.starts_with("Failed to rename"), "{renamed}");
     }
 
