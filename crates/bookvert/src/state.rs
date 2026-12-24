@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -124,7 +123,9 @@ impl Book {
                 for page in &self.pages {
                     let path = page.path.to_path(&self.source.path);
 
-                    let file = File::open(&path).with_context(|| Message::Opening(path.clone()))?;
+                    let file = fs
+                        .open(&path)
+                        .with_context(|| Message::Opening(path.clone()))?;
 
                     let mut entry = ReaderEntry::new(&page.path, file);
 

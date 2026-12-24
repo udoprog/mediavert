@@ -7,7 +7,6 @@ use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
@@ -19,7 +18,7 @@ use fanfare::{Diagnostic, List, Scope, Text};
 use language_tags::LanguageTag;
 use regex::Regex;
 use relative_path::RelativePathBuf;
-use terrarium::Filesystem;
+use terrarium::{File, Filesystem, OpenOptions};
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -629,7 +628,7 @@ pub fn entry(scope: &Scope, fs: &Filesystem, opts: &Bookvert) -> Result<()> {
             .with_context(|| Message::ParsingPickPredicate(pat.clone()))?;
     }
 
-    let mut unreadable = Unreadable::default();
+    let mut unreadable = Unreadable::new(fs);
 
     let step = scope.step("scanning");
     let books = scan(&step, fs, &opts.path, opts.out.as_deref(), &mut unreadable);
@@ -638,7 +637,7 @@ pub fn entry(scope: &Scope, fs: &Filesystem, opts: &Bookvert) -> Result<()> {
     let unreadable = unreadable.places.len();
 
     let step = scope.step("grouping");
-    let mut state = group_books(&step, opts, &picker, books);
+    let mut state = group_books(&step, fs, opts, &picker, books);
     step.ok();
 
     if state.volumes.is_empty() {
@@ -677,15 +676,22 @@ fn outcome(failed: usize, unreadable: usize) -> Result<()> {
 }
 
 /// Where the inputs are which could not be read.
-#[derive(Default)]
-struct Unreadable {
+struct Unreadable<'a> {
+    fs: &'a Filesystem,
     places: HashSet<PathBuf>,
 }
 
-impl Unreadable {
+impl<'a> Unreadable<'a> {
+    fn new(fs: &'a Filesystem) -> Self {
+        Self {
+            fs,
+            places: HashSet::new(),
+        }
+    }
+
     /// Returns `false` if `path` is known already, since inputs may overlap.
     fn insert(&mut self, path: &Path) -> bool {
-        self.places.insert(place(path))
+        self.places.insert(place(self.fs, path))
     }
 
     fn report(&mut self, scope: &Scope, path: &Path, message: impl fmt::Display) {
@@ -696,15 +702,20 @@ impl Unreadable {
 }
 
 /// Where `path` is, however it is written.
-fn place(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
+fn place(fs: &Filesystem, path: &Path) -> PathBuf {
+    fs.canonicalize(path).unwrap_or_else(|_| path.to_owned())
 }
 
 /// The directory `out` if it is strictly below the input `from_path`, spelled
 /// as when walking that. It holds what earlier runs wrote, so it is only
 /// searched if it, or a directory inside of it, is one of the `paths`.
-fn output_below(from_path: &Path, paths: &[PathBuf], out: &Path) -> Option<PathBuf> {
-    let canonical_dir = |path: &Path| path.canonicalize().ok().filter(|path| path.is_dir());
+fn output_below(
+    fs: &Filesystem,
+    from_path: &Path,
+    paths: &[PathBuf],
+    out: &Path,
+) -> Option<PathBuf> {
+    let canonical_dir = |path: &Path| fs.canonicalize(path).ok().filter(|path| fs.is_dir(path));
 
     let out = canonical_dir(out)?;
     let below = out.strip_prefix(canonical_dir(from_path)?).ok()?;
@@ -735,7 +746,7 @@ fn scan(
     fs: &Filesystem,
     paths: &[PathBuf],
     out: Option<&Path>,
-    unreadable: &mut Unreadable,
+    unreadable: &mut Unreadable<'_>,
 ) -> BTreeMap<BookLocation, Book> {
     let mut images = Vec::new();
     let mut archives = Vec::new();
@@ -745,7 +756,7 @@ fn scan(
     for from_path in paths {
         scope.activity(from_path.display());
 
-        let pruned = out.and_then(|out| output_below(from_path, paths, out));
+        let pruned = out.and_then(|out| output_below(fs, from_path, paths, out));
 
         if let Some(path) = &pruned
             && !noted
@@ -776,7 +787,7 @@ fn scan(
             let is_link = entry.is_symlink();
 
             if ty.is_symlink() && entry.depth() > 0 {
-                match fs::metadata(entry.path()) {
+                match fs.metadata(entry.path()) {
                     Ok(m) if m.is_dir() => {
                         let diagnostic = Diagnostic::warning("Skipped, a symlink to a directory");
                         scope.emit(diagnostic.file(entry.path().display()));
@@ -824,14 +835,14 @@ fn scan(
     let mut books = directory_books(
         scope,
         images,
-        |path| Ok((fs::canonicalize(path)?, fs::metadata(path)?.len())),
-        |path| fs::canonicalize(path),
+        |path| Ok((fs.canonicalize(path)?, fs.metadata(path)?.len())),
+        |path| fs.canonicalize(path),
         unreadable,
     );
 
     // A file is preferred over the links to it.
     archives.append(&mut linked_archives);
-    let archives = unique_archives(archives, place);
+    let archives = unique_archives(archives, |path| place(fs, path));
     let total = archives.len();
 
     for (n, (archive_path, archive)) in archives.into_iter().enumerate() {
@@ -868,7 +879,7 @@ fn directory_books(
     mut images: Vec<Image<'_>>,
     mut stat: impl FnMut(&Path) -> io::Result<(PathBuf, u64)>,
     resolve: impl Fn(&Path) -> io::Result<PathBuf>,
-    unreadable: &mut Unreadable,
+    unreadable: &mut Unreadable<'_>,
 ) -> BTreeMap<BookLocation, Book> {
     // A file is preferred over the links to it.
     images.sort_by(|a, b| {
@@ -1189,6 +1200,7 @@ fn archive_books(
 /// volume where `picker` says which.
 fn group_books(
     scope: &Scope,
+    fs: &Filesystem,
     opts: &Bookvert,
     picker: &Picker,
     books: BTreeMap<BookLocation, Book>,
@@ -1269,7 +1281,7 @@ fn group_books(
         _ => None,
     };
 
-    leave_out_outputs(scope, opts, &mut state);
+    leave_out_outputs(scope, fs, opts, &mut state);
 
     for volume in &mut state.volumes {
         volume.picked = match volume.books.len() {
@@ -1322,9 +1334,9 @@ fn output_path(opts: &Bookvert, file_name: &str) -> Option<PathBuf> {
 
 /// The place of a directory entry, which for a symlink is that of the link
 /// and not of what it points at.
-fn entry_place(path: &Path) -> Option<PathBuf> {
-    if !fs::symlink_metadata(path).ok()?.is_symlink() {
-        return path.canonicalize().ok();
+fn entry_place(fs: &Filesystem, path: &Path) -> Option<PathBuf> {
+    if !fs.symlink_metadata(path).ok()?.is_symlink() {
+        return fs.canonicalize(path).ok();
     }
 
     let parent = match path.parent() {
@@ -1332,27 +1344,28 @@ fn entry_place(path: &Path) -> Option<PathBuf> {
         _ => Path::new("."),
     };
 
-    Some(parent.canonicalize().ok()?.join(path.file_name()?))
+    Some(fs.canonicalize(parent).ok()?.join(path.file_name()?))
 }
 
 /// The files which volumes are written to, as far as they exist already.
-struct Outputs {
+struct Outputs<'a> {
+    fs: &'a Filesystem,
     volumes: HashMap<PathBuf, u32>,
 }
 
-impl Outputs {
-    fn new(opts: &Bookvert, name: &str, volumes: &[Volume]) -> Self {
+impl<'a> Outputs<'a> {
+    fn new(fs: &'a Filesystem, opts: &Bookvert, name: &str, volumes: &[Volume]) -> Self {
         let digits = volume_digits(opts, volumes);
 
         let volumes = volumes
             .iter()
             .filter_map(|volume| {
                 let target = output_path(opts, &output_name(name, volume.number, digits))?;
-                Some((entry_place(&target)?, volume.number))
+                Some((entry_place(fs, &target)?, volume.number))
             })
             .collect();
 
-        Self { volumes }
+        Self { fs, volumes }
     }
 
     /// The number of the volume which is written to the file `book` is read
@@ -1364,7 +1377,7 @@ impl Outputs {
 
         let path = &book.source.path;
 
-        [path.canonicalize().ok(), entry_place(path)]
+        [self.fs.canonicalize(path).ok(), entry_place(self.fs, path)]
             .iter()
             .flatten()
             .find_map(|place| self.volumes.get(place))
@@ -1375,12 +1388,12 @@ impl Outputs {
 /// Leaves out the archives which are to be written, and are there since an
 /// earlier run. One which is all there is of its volume is kept, and that
 /// volume is done.
-fn leave_out_outputs(scope: &Scope, opts: &Bookvert, state: &mut State) {
+fn leave_out_outputs(scope: &Scope, fs: &Filesystem, opts: &Bookvert, state: &mut State) {
     let Some(name) = &state.name else {
         return;
     };
 
-    let outputs = Outputs::new(opts, name, &state.volumes);
+    let outputs = Outputs::new(fs, opts, name, &state.volumes);
     let mut left_out = HashSet::new();
 
     for volume in &mut state.volumes {
@@ -1510,7 +1523,7 @@ fn write_volumes(
     volume_name: &str,
 ) -> Result<usize> {
     let digits = volume_digits(opts, &state.volumes);
-    let outputs = Outputs::new(opts, volume_name, &state.volumes);
+    let outputs = Outputs::new(fs, opts, volume_name, &state.volumes);
 
     // Volumes which are written, and not just left as they are.
     let written = state
@@ -1595,7 +1608,7 @@ fn write_volume(
     let comic_info = config_info(opts, volume_name, volume, book).context(Message::ComicInfo)?;
     scope.output(&comic_info);
 
-    if target.exists() && !opts.force {
+    if fs.exists(&target) && !opts.force {
         scope.skip_task("already exists, pass `--force` to overwrite it");
         return Ok(());
     }
@@ -1610,11 +1623,11 @@ fn write_volume(
         size = sink.len;
     } else {
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)
+            fs.create_dir_all(parent)
                 .with_context(|| Message::CreatingParentDir(parent.to_owned()))?;
         }
 
-        let p = PartFile::create(&target)?;
+        let p = PartFile::create(fs, &target)?;
         let (w, m) = write_book(BufWriter::new(&p.file), &comic_info, fs, book)
             .with_context(|| Message::WritingFile(p.path.clone()))?;
         w.into_inner()
@@ -1795,20 +1808,27 @@ impl Seek for CountingSink {
 }
 
 /// A temporary file next to a target, which is removed unless committed.
-struct PartFile {
+struct PartFile<'a> {
+    fs: &'a Filesystem,
     path: PathBuf,
     file: File,
     committed: bool,
 }
 
-impl PartFile {
-    fn create(target: &Path) -> Result<Self> {
+impl<'a> PartFile<'a> {
+    fn create(fs: &'a Filesystem, target: &Path) -> Result<Self> {
         let mut path = target.to_owned();
         path.add_extension("part");
 
-        let file = File::create(&path).with_context(|| Message::CreatingFile(path.clone()))?;
+        let mut options = OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+
+        let file = fs
+            .open_with(&path, &options)
+            .with_context(|| Message::CreatingFile(path.clone()))?;
 
         Ok(Self {
+            fs,
             path,
             file,
             committed: false,
@@ -1821,20 +1841,22 @@ impl PartFile {
             .sync_all()
             .with_context(|| Message::WritingFile(self.path.clone()))?;
 
-        fs::rename(&self.path, target).with_context(|| Message::Renaming {
-            from: self.path.clone(),
-            to: target.to_owned(),
-        })?;
+        self.fs
+            .rename(&self.path, target)
+            .with_context(|| Message::Renaming {
+                from: self.path.clone(),
+                to: target.to_owned(),
+            })?;
 
         self.committed = true;
         Ok(())
     }
 }
 
-impl Drop for PartFile {
+impl Drop for PartFile<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            _ = fs::remove_file(&self.path);
+            _ = self.fs.remove_file(&self.path);
         }
     }
 }
@@ -2004,17 +2026,16 @@ fn xml_escape(input: &str) -> Cow<'_, str> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::io::{self, ErrorKind};
     use std::path::{Component, Path, PathBuf};
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::{env, fs, io, process};
 
     use archive::Archive;
     use clap::Parser;
     use fanfare::Severity;
     use fanfare::testing::{Outcome, Recorder};
     use relative_path::RelativePathBuf;
-    use terrarium::{Filesystem, Real};
+    use terrarium::{Filesystem, Memory};
 
     use super::{
         Book, BookLocation, BookSource, BookSourceType, Bookvert, Image, Page, PageMetadata, Pat,
@@ -2022,8 +2043,8 @@ mod tests {
         directory_books, entry, group_books, natural_cmp, outcome, unique_archives, write_volumes,
     };
 
-    fn real() -> Filesystem {
-        Filesystem::from(Real)
+    fn empty() -> Filesystem {
+        Filesystem::from(Memory::new())
     }
 
     fn book(dir: &str, name: &str, pages: usize) -> Book {
@@ -2109,7 +2130,7 @@ mod tests {
 
         let opts = opts(&[]);
         let recorder = Recorder::new();
-        let state = group_books(&recorder, &opts, &Picker::default(), books);
+        let state = group_books(&recorder, &empty(), &opts, &Picker::default(), books);
         let described = recorder.end();
 
         let numbers = state.volumes.iter().map(|v| v.number).collect::<Vec<_>>();
@@ -2188,7 +2209,7 @@ mod tests {
 
         let opts = opts(&["--dry-run", "--out", "out"]);
         let recorder = Recorder::new();
-        let result = write_volumes(&recorder, &real(), &opts, &state, "../escape");
+        let result = write_volumes(&recorder, &empty(), &opts, &state, "../escape");
         let described = recorder.end();
 
         assert_eq!(result.unwrap(), 1);
@@ -2242,7 +2263,7 @@ mod tests {
         }
 
         let recorder = Recorder::new();
-        let state = group_books(&recorder, &opts, &picker, books);
+        let state = group_books(&recorder, &empty(), &opts, &picker, books);
         recorder.end();
         state
     }
@@ -2475,7 +2496,7 @@ mod tests {
                 images,
                 |path| Ok((placed(path), 100)),
                 unresolved,
-                &mut Unreadable::default(),
+                &mut Unreadable::new(&empty()),
             );
             assert!(recorder.end().diagnostics().is_empty());
 
@@ -2569,7 +2590,7 @@ mod tests {
                 Ok((target.map_or(path, |(_, to)| Path::new(to)).to_owned(), 1))
             },
             unresolved,
-            &mut Unreadable::default(),
+            &mut Unreadable::new(&empty()),
         );
         let described = recorder.end();
 
@@ -2592,7 +2613,8 @@ mod tests {
             .map(|path| image(input, PathBuf::from(path), false));
 
         let recorder = Recorder::new();
-        let mut unreadable = Unreadable::default();
+        let fs = empty();
+        let mut unreadable = Unreadable::new(&fs);
 
         let books = directory_books(
             &recorder,
@@ -2641,7 +2663,7 @@ mod tests {
             images,
             |path| Ok((path.to_owned(), 1)),
             unresolved,
-            &mut Unreadable::default(),
+            &mut Unreadable::new(&empty()),
         );
         let described = recorder.end();
         assert_eq!(books.len(), 1);
@@ -2668,136 +2690,143 @@ mod tests {
         );
     }
 
-    /// A directory which is removed once dropped.
-    struct Dir {
-        path: PathBuf,
+    /// A filesystem with each of `files` in it.
+    fn memory(files: &[&str]) -> Memory {
+        let memory = Memory::new();
+        put(&memory, files);
+        memory
     }
 
-    impl Dir {
-        fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!("bookvert-test-{}-{n}", process::id()));
-            fs::create_dir(&path).unwrap();
-            Self { path }
-        }
-
-        fn path(&self, path: &str) -> PathBuf {
-            self.path.join(path)
-        }
-
-        fn write(&self, path: &str) {
-            let path = self.path(path);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "contents").unwrap();
-        }
-
-        /// Runs on `in` without the picker, returning the error, the
-        /// diagnostics and the files written to `out`.
-        fn run(&self) -> (Option<String>, Vec<(Severity, String)>, Vec<String>) {
-            let out = self.path("out");
-            fs::create_dir_all(&out).unwrap();
-
-            let input = self.path("in");
-            let opts = opts(&[
-                "-n",
-                "--name=X",
-                "--out",
-                out.to_str().unwrap(),
-                input.to_str().unwrap(),
-            ]);
-
-            let recorder = Recorder::new();
-            let error = entry(&recorder, &real(), &opts)
-                .err()
-                .map(|e| e.to_string());
-
-            let diagnostics = recorder
-                .end()
-                .diagnostics()
-                .iter()
-                .map(|d| {
-                    let file = Path::new(d.file().unwrap_or_default());
-                    let file = file.strip_prefix(&input).unwrap_or(file);
-                    (d.severity(), file.display().to_string())
-                })
-                .collect();
-
-            let mut written = fs::read_dir(&out)
-                .unwrap()
-                .map(|e| e.unwrap().file_name().into_string().unwrap())
-                .collect::<Vec<_>>();
-            written.sort();
-            (error, diagnostics, written)
+    fn put(memory: &Memory, files: &[&str]) {
+        for file in files {
+            memory.put(file, b"contents").unwrap();
         }
     }
 
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            _ = fs::remove_dir_all(&self.path);
-        }
+    /// The names of what is in `path`.
+    fn list(memory: &Memory, path: &str) -> Vec<String> {
+        let mut names = memory
+            .read_dir(path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    }
+
+    /// Runs on `/in` without the picker, returning the error, the diagnostics
+    /// and the files written to `/out`.
+    fn run(memory: &Memory) -> (Option<String>, Vec<(Severity, String)>, Vec<String>) {
+        memory.create_dir_all("/out").unwrap();
+
+        let opts = opts(&["-n", "--name=X", "--out", "/out", "/in"]);
+        let fs = Filesystem::from(memory.clone());
+        let recorder = Recorder::new();
+        let error = entry(&recorder, &fs, &opts).err().map(|e| e.to_string());
+
+        let diagnostics = recorder
+            .end()
+            .diagnostics()
+            .iter()
+            .map(|d| {
+                let file = Path::new(d.file().unwrap_or_default());
+                let file = file.strip_prefix("/in").unwrap_or(file);
+                (d.severity(), file.display().to_string())
+            })
+            .collect();
+
+        (error, diagnostics, list(memory, "/out"))
     }
 
     #[test]
     fn broken_archive_fails_after_the_rest_is_written() {
-        let dir = Dir::new();
-        dir.write("in/Vol 1/1.jpg");
-        dir.write("in/Vol 2.zip");
-        dir.write("in/Vol 3/1.jpg");
+        let memory = memory(&["/in/Vol 1/1.jpg", "/in/Vol 2.zip", "/in/Vol 3/1.jpg"]);
 
-        let (error, _, written) = dir.run();
+        let (error, _, written) = run(&memory);
         assert_eq!(error.as_deref(), Some("1 input could not be read"));
         assert_eq!(written, ["X 001.cbz", "X 003.cbz"]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn unreadable_directory_fails_after_the_rest_is_written() {
-        use std::os::unix::fs::PermissionsExt;
+        let memory = memory(&["/in/Vol 1/1.jpg", "/in/Vol 2/1.jpg"]);
 
-        let dir = Dir::new();
-        dir.write("in/Vol 1/1.jpg");
-        dir.write("in/Vol 2/1.jpg");
+        // Permissions are not enforced in memory. The input and the first
+        // volume are read before this.
+        _ = memory.fail_reads(2, 1, ErrorKind::PermissionDenied);
 
-        let locked = dir.path("in/Vol 2");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-
-        // Permissions don't apply to root.
-        if fs::read_dir(&locked).is_err() {
-            let (error, diagnostics, written) = dir.run();
-            assert_eq!(error.as_deref(), Some("1 input could not be read"));
-            assert_eq!(diagnostics, [(Severity::Error, "Vol 2".to_owned())]);
-            assert_eq!(written, ["X 001.cbz"]);
-        }
-
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let (error, diagnostics, written) = run(&memory);
+        assert_eq!(error.as_deref(), Some("1 input could not be read"));
+        assert_eq!(diagnostics, [(Severity::Error, "Vol 2".to_owned())]);
+        assert_eq!(written, ["X 001.cbz"]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinks_are_followed_for_files() {
-        use std::os::unix::fs::symlink;
+        let memory = memory(&["/elsewhere/1.jpg"]);
+        memory.create_dir_all("/in/Vol 1").unwrap();
+        memory
+            .symlink("/elsewhere/1.jpg", "/in/Vol 1/1.jpg")
+            .unwrap();
+        memory.symlink("/elsewhere", "/in/Vol 2").unwrap();
 
-        let dir = Dir::new();
-        dir.write("elsewhere/1.jpg");
-        fs::create_dir_all(dir.path("in/Vol 1")).unwrap();
-        symlink(dir.path("elsewhere/1.jpg"), dir.path("in/Vol 1/1.jpg")).unwrap();
-        symlink(dir.path("elsewhere"), dir.path("in/Vol 2")).unwrap();
-
-        let (error, diagnostics, written) = dir.run();
+        let (error, diagnostics, written) = run(&memory);
         assert_eq!(error, None);
         assert_eq!(diagnostics, [(Severity::Warning, "Vol 2".to_owned())]);
         assert_eq!(written, ["X 001.cbz"]);
 
         // An incomplete volume is not written.
-        dir.write("in/Vol 3/1.jpg");
-        symlink("missing.jpg", dir.path("in/Vol 3/2.jpg")).unwrap();
-        symlink("missing.txt", dir.path("in/Vol 3/2.txt")).unwrap();
+        put(&memory, &["/in/Vol 3/1.jpg"]);
+        memory.symlink("missing.jpg", "/in/Vol 3/2.jpg").unwrap();
+        memory.symlink("missing.txt", "/in/Vol 3/2.txt").unwrap();
 
-        let (error, _, written) = dir.run();
+        let (error, _, written) = run(&memory);
         assert_eq!(error.as_deref(), Some("1 input could not be read"));
         assert_eq!(written, ["X 001.cbz"]);
+    }
+
+    #[test]
+    fn failed_write_leaves_no_part_file_and_keeps_the_existing_book() {
+        let opts = opts(&["-n", "--name=X", "--force", "--out=/out", "/in"]);
+
+        // Runs with one change failing once `after` others are made, returning
+        // the error of the volume if that is reached.
+        let fail = |after| {
+            let memory = memory(&["/in/Vol 1/1.jpg"]);
+            memory.put("/out/X 001.cbz", b"existing").unwrap();
+            _ = memory.fail(after, 1);
+
+            let fs = Filesystem::from(memory.clone());
+            let recorder = Recorder::new();
+            let result = entry(&recorder, &fs, &opts);
+            let described = recorder.end();
+
+            if !memory.fail(0, 0) {
+                assert!(result.is_ok());
+                assert_ne!(memory.read("/out/X 001.cbz").unwrap(), b"existing");
+                return None;
+            }
+
+            assert_eq!(result.unwrap_err().to_string(), "1 volume failed");
+            assert_eq!(list(&memory, "/out"), ["X 001.cbz"]);
+            assert_eq!(memory.read("/out/X 001.cbz").unwrap(), b"existing");
+
+            let task = described.group("writing").task("X 001.cbz");
+            Some(task.error().unwrap().to_owned())
+        };
+
+        // The first change is to make the output directory, which is there.
+        let created = fail(1).unwrap();
+        assert!(created.starts_with("Failed to create file"), "{created}");
+
+        let written = fail(2).unwrap();
+        assert!(written.starts_with("Failed to write file"), "{written}");
+
+        // The last change. Some of those before it are made while the archive
+        // is finished, where zip has a debug assertion which fails if writing
+        // works again after an error.
+        let renamed = (3..100).rev().find_map(fail).unwrap();
+        assert!(renamed.starts_with("Failed to rename"), "{renamed}");
     }
 
     #[test]
@@ -2806,28 +2835,23 @@ mod tests {
         assert_eq!(opts(&["a", "b"]).path, [Path::new("a"), Path::new("b")]);
     }
 
-    /// The names of what is in `path`.
-    fn list(path: &Path) -> Vec<String> {
-        let mut names = fs::read_dir(path)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .collect::<Vec<_>>();
-        names.sort();
-        names
-    }
-
     /// Runs on `paths` without the picker, returning the notes.
-    fn run_noted(dir: &Dir, out: &str, name: &str, args: &[&str], paths: &[&str]) -> Vec<String> {
-        let out = dir.path(out);
+    fn run_noted(
+        memory: &Memory,
+        out: &str,
+        name: &str,
+        args: &[&str],
+        paths: &[&str],
+    ) -> Vec<String> {
         let mut opts = opts(&["-n", "--name", name]);
         let parsed = self::opts(args);
         opts.force = parsed.force;
         opts.volume_digits = parsed.volume_digits;
-        opts.out = Some(out);
-        opts.path = paths.iter().map(|path| dir.path(path)).collect();
+        opts.out = Some(PathBuf::from(out));
+        opts.path = paths.iter().map(PathBuf::from).collect();
 
         let recorder = Recorder::new();
-        entry(&recorder, &real(), &opts).unwrap();
+        entry(&recorder, &Filesystem::from(memory.clone()), &opts).unwrap();
         let described = recorder.end();
         described.notes().into_iter().map(str::to_owned).collect()
     }
@@ -2837,21 +2861,17 @@ mod tests {
         // The numbers in the last name are what its archives are numbered by.
         for name in ["X", "X v3"] {
             for args in [&[][..], &["--force"], &["--volume-digits=1"]] {
-                let dir = Dir::new();
+                let memory = memory(&["/in/Vol 1/1.jpg", "/in/Vol 2/1.jpg", "/in/Vol 3/1.jpg"]);
 
-                for n in 1..=3 {
-                    dir.write(&format!("in/Vol {n}/1.jpg"));
-                }
-
-                assert!(run_noted(&dir, "in", name, args, &["in"]).is_empty());
-                let files = list(&dir.path("in"));
+                assert!(run_noted(&memory, "/in", name, args, &["/in"]).is_empty());
+                let files = list(&memory, "/in");
                 assert_eq!(files.len(), 6, "{files:?}");
 
                 for _ in 0..2 {
-                    let notes = run_noted(&dir, "in", name, args, &["in"]);
+                    let notes = run_noted(&memory, "/in", name, args, &["/in"]);
                     assert_eq!(notes.len(), 1, "{notes:?}");
                     assert!(notes[0].starts_with("Left out 3 archives"), "{notes:?}");
-                    assert_eq!(list(&dir.path("in")), files);
+                    assert_eq!(list(&memory, "/in"), files);
                 }
             }
         }
@@ -2859,23 +2879,19 @@ mod tests {
 
     #[test]
     fn output_without_another_source_is_done() {
-        let dir = Dir::new();
-        dir.write("in/Vol 1/1.jpg");
-        dir.write("in/Vol 2/1.jpg");
-        run_noted(&dir, "in", "X", &[], &["in"]);
-        fs::remove_dir_all(dir.path("in/Vol 1")).unwrap();
+        let memory = memory(&["/in/Vol 1/1.jpg", "/in/Vol 2/1.jpg"]);
+        run_noted(&memory, "/in", "X", &[], &["/in"]);
+        memory.remove_dir_all("/in/Vol 1").unwrap();
 
-        let done = dir.path("in/X 001.cbz");
-        let before = fs::metadata(&done).unwrap().modified().unwrap();
+        let modified = || memory.metadata("/in/X 001.cbz").unwrap().modified();
+        let before = modified().unwrap();
 
         for args in [&[][..], &["--force"]] {
-            let mut opts = opts(&["-n", "--name=X"]);
+            let mut opts = opts(&["-n", "--name=X", "--out=/in", "/in"]);
             opts.force = !args.is_empty();
-            opts.out = Some(dir.path("in"));
-            opts.path = vec![dir.path("in")];
 
             let recorder = Recorder::new();
-            entry(&recorder, &real(), &opts).unwrap();
+            entry(&recorder, &Filesystem::from(memory.clone()), &opts).unwrap();
             let described = recorder.end();
 
             let task = described.group("writing").task("X 001.cbz");
@@ -2883,22 +2899,21 @@ mod tests {
                 task.outcome(),
                 Outcome::Skipped("already done, it is its own source")
             );
-            assert_eq!(fs::metadata(&done).unwrap().modified().unwrap(), before);
-            assert_eq!(list(&dir.path("in")), ["Vol 2", "X 001.cbz", "X 002.cbz"]);
+            assert_eq!(modified().unwrap(), before);
+            assert_eq!(list(&memory, "/in"), ["Vol 2", "X 001.cbz", "X 002.cbz"]);
         }
     }
 
     #[test]
     fn output_is_never_read_while_it_is_replaced() {
-        let dir = Dir::new();
-        dir.write("in/Vol 1/1.jpg");
-        dir.write("in/Vol 2/1.jpg");
-        run_noted(&dir, "in", "X", &[], &["in"]);
+        let memory = memory(&["/in/Vol 1/1.jpg", "/in/Vol 2/1.jpg"]);
+        run_noted(&memory, "/in", "X", &[], &["/in"]);
+        let fs = Filesystem::from(memory);
 
         // As if the name was given in the picker.
         let archive = || {
             let mut book = book("", "X 001.cbz", 1);
-            book.source.path = dir.path("in/X 001.cbz");
+            book.source.path = PathBuf::from("/in/X 001.cbz");
             book.source.kind = BookSourceType::Archive(Archive::Zip);
             book.pages[0].path = RelativePathBuf::from("p0.jpg");
             book
@@ -2910,18 +2925,17 @@ mod tests {
             picked: Some(0),
         };
 
-        let vol_1 = || book(dir.path("in").to_str().unwrap(), "Vol 1", 0);
+        let vol_1 = || book("/in", "Vol 1", 0);
 
         for (first, second, failed) in [(archive(), archive(), 0), (vol_1(), archive(), 1)] {
             let mut state = State::default();
             state.volumes.push(volume(1, first));
             state.volumes.push(volume(3, second));
 
-            let mut opts = opts(&["--force", "--dry-run"]);
-            opts.out = Some(dir.path("in"));
+            let opts = opts(&["--force", "--dry-run", "--out=/in"]);
 
             let recorder = Recorder::new();
-            let count = write_volumes(&recorder, &real(), &opts, &state, "X");
+            let count = write_volumes(&recorder, &fs, &opts, &state, "X");
             let described = recorder.end();
             assert_eq!(count.unwrap(), failed);
 
@@ -2934,25 +2948,28 @@ mod tests {
 
     #[test]
     fn output_below_the_input_is_left_out() {
-        let dir = Dir::new();
-        dir.write("in/Vol 1/1.jpg");
-        assert!(run_noted(&dir, "in/out", "X", &[], &["in"]).is_empty());
+        let memory = memory(&["/in/Vol 1/1.jpg"]);
+        assert!(run_noted(&memory, "/in/out", "X", &[], &["/in"]).is_empty());
 
         for args in [&[][..], &["--force"]] {
             // Another name, which its archives can't be told by.
             for name in ["X", "Y"] {
-                let notes = run_noted(&dir, "in/../in/out", name, args, &["in", "in/../in"]);
+                let paths = ["/in", "/in/../in"];
+                let notes = run_noted(&memory, "/in/../in/out", name, args, &paths);
                 assert_eq!(notes.len(), 1, "{notes:?}");
                 assert!(notes[0].contains("the output directory"), "{notes:?}");
             }
         }
 
-        assert_eq!(list(&dir.path("in/out")), ["X 001.cbz", "Y 001.cbz"]);
+        assert_eq!(list(&memory, "/in/out"), ["X 001.cbz", "Y 001.cbz"]);
     }
 
     #[test]
     fn current_directory_is_only_left_out_if_given_as_output() {
-        // Tests run in the directory of the crate, which is below this.
+        let memory = Memory::new();
+        memory.create_dir_all("/in/current").unwrap();
+        memory.set_current_dir("/in/current").unwrap();
+        let fs = Filesystem::from(memory);
         let paths = [PathBuf::from("..")];
 
         for (args, left_out) in [(&[][..], 0), (&["--out", "."], 1)] {
@@ -2960,14 +2977,8 @@ mod tests {
             assert_eq!(opts.out_dir(), Path::new("."));
 
             let recorder = Recorder::new();
-            let mut unreadable = Unreadable::default();
-            super::scan(
-                &recorder,
-                &real(),
-                &paths,
-                opts.out.as_deref(),
-                &mut unreadable,
-            );
+            let mut unreadable = Unreadable::new(&fs);
+            super::scan(&recorder, &fs, &paths, opts.out.as_deref(), &mut unreadable);
             let described = recorder.end();
 
             let notes = described.notes();
@@ -2977,13 +2988,11 @@ mod tests {
 
     #[test]
     fn output_given_as_a_path_is_searched() {
-        for given in ["in/out", "in/out/Vol 2"] {
-            let dir = Dir::new();
-            dir.write("in/Vol 1/1.jpg");
-            dir.write("in/out/Vol 2/1.jpg");
+        for given in ["/in/out", "/in/out/Vol 2"] {
+            let memory = memory(&["/in/Vol 1/1.jpg", "/in/out/Vol 2/1.jpg"]);
 
-            assert!(run_noted(&dir, "in/out", "X", &[], &["in", given]).is_empty());
-            let files = list(&dir.path("in/out"));
+            assert!(run_noted(&memory, "/in/out", "X", &[], &["/in", given]).is_empty());
+            let files = list(&memory, "/in/out");
             assert_eq!(files, ["Vol 2", "X 001.cbz", "X 002.cbz"]);
         }
     }
