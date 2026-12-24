@@ -5,15 +5,14 @@ use core::fmt;
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use archive::Archive;
 use archive::walk::Walk;
 use fanfare::{Diagnostic, Scope};
 use relative_path::{Component, RelativePath, RelativePathBuf};
-use terrarium::Filesystem;
+use terrarium::{File, Filesystem, OpenOptions};
 
 use crate::bitrates::Bitrates;
 use crate::cli::RunCommand;
@@ -50,21 +49,22 @@ pub(crate) struct Config {
     pub(crate) trash: PathBuf,
 }
 
-/// How source files are linked, moved, copied and removed.
+/// How source files are linked and renamed.
+///
+/// Tests replace these to fail like between two filesystems, which one in
+/// memory can't do.
 pub(crate) struct FileOps {
-    pub(crate) hard_link: fn(&Path, &Path) -> io::Result<()>,
-    pub(crate) rename: fn(&Path, &Path) -> io::Result<()>,
-    pub(crate) copy: fn(&mut dyn io::Read, &mut File) -> io::Result<u64>,
-    pub(crate) remove_file: fn(&Path) -> io::Result<()>,
+    pub(crate) hard_link: LinkOrRename,
+    pub(crate) rename: LinkOrRename,
 }
+
+pub(crate) type LinkOrRename = fn(&Filesystem, &Path, &Path) -> io::Result<()>;
 
 impl Default for FileOps {
     fn default() -> Self {
         Self {
-            hard_link: |from, to| fs::hard_link(from, to),
-            rename: |from, to| fs::rename(from, to),
-            copy: |reader, writer| io::copy(reader, writer),
-            remove_file: |path| fs::remove_file(path),
+            hard_link: |fs, from, to| fs.hard_link(from, to),
+            rename: |fs, from, to| fs.rename(from, to),
         }
     }
 }
@@ -78,7 +78,10 @@ impl Config {
     /// put there. One is searched after all if it, or a directory inside of it,
     /// is given as a path.
     fn left_out(&self) -> Vec<(&'static str, PathBuf)> {
-        let canonical_dir = |path: &Path| path.canonicalize().ok().filter(|path| path.is_dir());
+        let canonical_dir = |path: &Path| {
+            let path = self.fs.canonicalize(path).ok()?;
+            self.fs.is_dir(&path).then_some(path)
+        };
 
         let given = self
             .paths
@@ -124,7 +127,7 @@ impl Config {
         let mut noted = HashSet::new();
 
         for walk_path in &self.paths {
-            let dir = if walk_path.is_file() {
+            let dir = if self.fs.is_file(walk_path) {
                 let Some(dir) = walk_path.parent() else {
                     // This only happens for empty arguments, so they should
                     // subsequently be ignored.
@@ -138,7 +141,7 @@ impl Config {
 
             let mut pruned = Vec::new();
 
-            if let Ok(root) = walk_path.canonicalize() {
+            if let Ok(root) = self.fs.canonicalize(walk_path) {
                 for (what, dir) in &left_out {
                     let Ok(below) = dir.strip_prefix(&root) else {
                         continue;
@@ -176,7 +179,7 @@ impl Config {
 
                 let is_link = entry.depth() > 0 && entry.is_symlink();
 
-                let metadata = match fs::metadata(walked) {
+                let metadata = match self.fs.metadata(walked) {
                     Ok(metadata) => metadata,
                     Err(e) if is_link => {
                         let message = format_args!("Skipped, cannot follow the symlink: {e}");
@@ -199,7 +202,7 @@ impl Config {
                     continue;
                 }
 
-                let canonical = match walked.canonicalize() {
+                let canonical = match self.fs.canonicalize(walked) {
                     Ok(canonical) => canonical,
                     Err(e) => {
                         let message = format_args!("Cannot read: {e}");
@@ -387,14 +390,14 @@ impl Config {
 
                         // A source might be a link to what is its destination.
                         if let Source::File { file } = source
-                            && (is_same_entry(tasks.db.file(file)?, &to_path)
-                                || is_same_entry(&canonical, &to_path))
+                            && (is_same_entry(&self.fs, tasks.db.file(file)?, &to_path)
+                                || is_same_entry(&self.fs, &canonical, &to_path))
                         {
                             tasks.keep_files.insert(file);
                             continue;
                         }
 
-                        match planned.entry(normalize(&to_path)?) {
+                        match planned.entry(normalize(&self.fs, &to_path)?) {
                             Entry::Occupied(e) => {
                                 tasks.errors.push(PathError::new(
                                     source.clone(),
@@ -417,7 +420,7 @@ impl Config {
                         }
 
                         // A dangling symlink is there too.
-                        let found = fs::symlink_metadata(&to_path).is_ok();
+                        let found = self.fs.symlink_metadata(&to_path).is_ok();
                         let exists = found && !self.force;
                         let replaces = found && self.force;
 
@@ -425,7 +428,7 @@ impl Config {
                             // A symlink to the source needs it to stay, and a
                             // dangling one doesn't have its contents.
                             if let Source::File { file } = source
-                                && !to_path.canonicalize().is_ok_and(|p| p != canonical)
+                                && !self.fs.canonicalize(&to_path).is_ok_and(|p| p != canonical)
                             {
                                 tasks.keep_files.insert(file);
                             }
@@ -438,7 +441,7 @@ impl Config {
 
                         let part_path = to_path.with_added_extension(&self.part_ext);
 
-                        if fs::symlink_metadata(&part_path).is_ok() {
+                        if self.fs.symlink_metadata(&part_path).is_ok() {
                             pre_remove.push(("partial file", part_path.clone()));
                         }
 
@@ -489,8 +492,8 @@ impl Config {
 }
 
 /// Fail if `to` exists, unless `force` allows for replacing it.
-fn check_replace(to: &Path, force: bool) -> Result<()> {
-    if !force && fs::symlink_metadata(to).is_ok() {
+fn check_replace(fs: &Filesystem, to: &Path, force: bool) -> Result<()> {
+    if !force && fs.symlink_metadata(to).is_ok() {
         return Err(Error::from(Message::DestinationExists(to.to_owned())));
     }
 
@@ -511,33 +514,40 @@ pub(crate) fn is_link_unsupported(e: &io::Error) -> bool {
     ) || (cfg!(windows) && matches!(e.raw_os_error(), Some(1 | 50)))
 }
 
+/// Open a file to write to it, which is created or truncated.
+fn create(fs: &Filesystem, path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    fs.open_with(path, options.write(true).create(true).truncate(true))
+}
+
 /// Copy a file which can't be linked or renamed.
 ///
 /// This is synced, since the source might be removed next, and since a network
 /// filesystem might not report a failed write before that.
-fn copy_file(file_ops: &FileOps, from: &Path, to: &Path) -> io::Result<()> {
-    let mut reader = File::open(from)?;
+fn copy_file(fs: &Filesystem, from: &Path, to: &Path) -> io::Result<()> {
+    let mut reader = fs.open(from)?;
     let metadata = reader.metadata()?;
-    let mut writer = File::create(to)?;
-    (file_ops.copy)(&mut reader, &mut writer)?;
+    let mut writer = create(fs, to)?;
+    io::copy(&mut reader, &mut writer)?;
 
     // Not every filesystem has these, and the contents are what matters.
     if let Ok(modified) = metadata.modified() {
         _ = writer.set_modified(modified);
     }
 
-    _ = writer.set_permissions(metadata.permissions());
+    _ = fs.set_permissions(to, metadata.permissions());
     writer.sync_all()
 }
 
 /// Rename `part_path` to `to`, which with `force` replaces it in one step if it
 /// exists.
-pub(crate) fn replace(part_path: &Path, to: &Path, force: bool) -> Result<()> {
-    check_replace(to, force)?;
-    fs::rename(part_path, to).with_context(|| Message::RenamingFile(part_path.to_owned()))?;
+pub(crate) fn replace(fs: &Filesystem, part_path: &Path, to: &Path, force: bool) -> Result<()> {
+    check_replace(fs, to, force)?;
+    fs.rename(part_path, to)
+        .with_context(|| Message::RenamingFile(part_path.to_owned()))?;
 
     // Renaming does nothing if both paths are links to the same file.
-    match fs::remove_file(part_path) {
+    match fs.remove_file(part_path) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => {
             Err(e).with_context(|| Message::RemovingFile(part_path.to_owned()))
         }
@@ -557,19 +567,19 @@ fn is_under(path: &Path, base: &Path) -> bool {
 /// Test if both paths name the same directory entry, however they are written.
 ///
 /// Two hard links to the same file are different entries.
-pub(crate) fn is_same_entry(a: &Path, b: &Path) -> bool {
+pub(crate) fn is_same_entry(fs: &Filesystem, a: &Path, b: &Path) -> bool {
     let (Some(a_name), Some(b_name)) = (a.file_name(), b.file_name()) else {
         return false;
     };
 
     let b_dir = parent_dir(b);
 
-    if !is_same_file(parent_dir(a), b_dir) {
+    if !is_same_file(fs, parent_dir(a), b_dir) {
         return false;
     }
 
     // If the filesystem ignores case, a name can exist without being listed.
-    a_name == b_name || (is_same_file(a, b) && !is_listed(b_dir, b_name))
+    a_name == b_name || (is_same_file(fs, a, b) && !is_listed(fs, b_dir, b_name))
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -579,47 +589,38 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-#[cfg(unix)]
-fn is_same_file(a: &Path, b: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-
-    let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) else {
+fn is_same_file(fs: &Filesystem, a: &Path, b: &Path) -> bool {
+    let (Ok(a), Ok(b)) = (fs.metadata(a), fs.metadata(b)) else {
         return false;
     };
 
-    a.dev() == b.dev() && a.ino() == b.ino()
-}
-
-#[cfg(not(unix))]
-fn is_same_file(a: &Path, b: &Path) -> bool {
-    let (Ok(a), Ok(b)) = (a.canonicalize(), b.canonicalize()) else {
-        return false;
-    };
-
-    a == b
+    a.id() == b.id()
 }
 
 /// Test if `dir` has an entry with exactly this name.
-fn is_listed(dir: &Path, name: &OsStr) -> bool {
-    fs::read_dir(dir).is_ok_and(|entries| entries.flatten().any(|e| e.file_name() == name))
+fn is_listed(fs: &Filesystem, dir: &Path, name: &OsStr) -> bool {
+    fs.read_dir(dir)
+        .is_ok_and(|entries| entries.flatten().any(|e| e.file_name() == name))
 }
 
 /// Normalise a path that might not exist yet, by canonicalising its deepest
 /// existing ancestor.
-fn normalize(path: &Path) -> Result<PathBuf> {
+fn normalize(fs: &Filesystem, path: &Path) -> Result<PathBuf> {
     let mut rest = Vec::new();
     let mut current = path;
 
     loop {
-        if let Ok(canonical) = current.canonicalize() {
+        if let Ok(canonical) = fs.canonicalize(current) {
             let mut out = canonical;
             out.extend(rest.iter().rev());
             return Ok(out);
         }
 
         let (Some(parent), Some(name)) = (current.parent(), current.file_name()) else {
-            let mut out = std::path::absolute(current)
+            let mut out = fs
+                .current_dir()
                 .with_context(|| Message::MakingAbsolute(current.to_owned()))?;
+            out.push(current);
             out.extend(rest.iter().rev());
             return Ok(out);
         };
@@ -900,15 +901,20 @@ impl Db {
 
     /// Test if `to` is the source itself, or the file it points at if it is a
     /// symlink.
-    pub(crate) fn is_own_destination(&self, source: &Source, to: &Path) -> Result<bool> {
+    pub(crate) fn is_own_destination(
+        &self,
+        fs: &Filesystem,
+        source: &Source,
+        to: &Path,
+    ) -> Result<bool> {
         let Some(file) = self.as_file(source)? else {
             return Ok(false);
         };
 
-        Ok(is_same_entry(file, to)
-            || file
-                .canonicalize()
-                .is_ok_and(|file| is_same_entry(&file, to)))
+        Ok(is_same_entry(fs, file, to)
+            || fs
+                .canonicalize(file)
+                .is_ok_and(|file| is_same_entry(fs, &file, to)))
     }
 
     /// Hard link the source to `to`, which must not exist, or copy it there if
@@ -927,14 +933,14 @@ impl Db {
             return Err(Error::from(Message::LinkFromArchive));
         };
 
-        let file = file
-            .canonicalize()
+        let file = fs
+            .canonicalize(file)
             .with_context(|| Message::Canonicalizing(file.to_owned()))?;
 
-        match (file_ops.hard_link)(&file, to) {
+        match (file_ops.hard_link)(fs, &file, to) {
             Ok(()) => Ok(TransferKind::Link),
             Err(e) if is_link_unsupported(&e) => {
-                self.copy_to(fs, file_ops, source, to)?;
+                self.copy_to(fs, source, to)?;
                 Ok(TransferKind::Copy)
             }
             Err(e) => Err(e).context(Message::CreatingHardLink),
@@ -942,23 +948,15 @@ impl Db {
     }
 
     /// Copy the source to `to`.
-    pub(crate) fn copy_to(
-        &self,
-        fs: &Filesystem,
-        file_ops: &FileOps,
-        source: &Source,
-        to: &Path,
-    ) -> Result<()> {
+    pub(crate) fn copy_to(&self, fs: &Filesystem, source: &Source, to: &Path) -> Result<()> {
         match source {
             Source::Archive { archive, path } => {
                 let contents = self.archive_contents(fs, *archive, path)?;
-                let mut writer = File::create(to).context(Message::WritingFile)?;
-
-                (file_ops.copy)(&mut contents.as_slice(), &mut writer)
-                    .context(Message::WritingFile)?;
+                let mut writer = create(fs, to).context(Message::WritingFile)?;
+                writer.write_all(&contents).context(Message::WritingFile)?;
             }
             Source::File { file } => {
-                copy_file(file_ops, self.file(*file)?, to).context(Message::CopyingFile)?;
+                copy_file(fs, self.file(*file)?, to).context(Message::CopyingFile)?;
             }
         }
 
@@ -971,6 +969,7 @@ impl Db {
     /// is a symlink or `to` is on another filesystem.
     pub(crate) fn rename_to(
         &self,
+        fs: &Filesystem,
         file_ops: &FileOps,
         source: &Source,
         to: &Path,
@@ -981,31 +980,31 @@ impl Db {
             return Err(Error::from(Message::MoveFromArchive));
         };
 
-        let metadata = fs::symlink_metadata(file).context(Message::MovingFile)?;
+        let metadata = fs.symlink_metadata(file).context(Message::MovingFile)?;
 
         if metadata.is_symlink() {
             return Ok(false);
         }
 
-        check_replace(to, force)?;
+        check_replace(fs, to, force)?;
 
-        match (file_ops.rename)(file, to) {
+        match (file_ops.rename)(fs, file, to) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => return Ok(false),
             Err(e) => return Err(e).context(Message::MovingFile),
         }
 
-        if fs::symlink_metadata(file).is_err() {
+        if fs.symlink_metadata(file).is_err() {
             return Ok(true);
         }
 
         // Renaming does nothing if both paths are links to the same file. They
         // might even be the same directory entry, so the source can't just be
         // removed. Moving it aside first is safe in both cases.
-        fs::rename(file, part_path).context(Message::MovingFile)?;
+        fs.rename(file, part_path).context(Message::MovingFile)?;
 
-        if let Err(e) = replace(part_path, to, true) {
-            fs::rename(part_path, file)
+        if let Err(e) = replace(fs, part_path, to, true) {
+            fs.rename(part_path, file)
                 .with_context(|| Message::RenamingFile(part_path.to_owned()))?;
             return Err(e);
         }

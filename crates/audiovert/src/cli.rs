@@ -3,7 +3,6 @@ use core::fmt::{self, Write as _};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output, Stdio};
@@ -194,7 +193,7 @@ pub fn entry(scope: &Scope, fs: &Filesystem, opts: &Audiovert) -> Result<()> {
             for d in ["trash", "Trash"] {
                 trash.push(d);
 
-                if trash.is_dir() {
+                if fs.is_dir(&trash) {
                     break 'trash trash;
                 }
 
@@ -447,7 +446,10 @@ fn run_task(
                     return Ok(());
                 }
 
-                fs::remove_file(path).with_context(|| Message::RemovingFile(path.clone()))
+                config
+                    .fs
+                    .remove_file(path)
+                    .with_context(|| Message::RemovingFile(path.clone()))
             })?;
     }
 
@@ -460,7 +462,7 @@ fn run_task(
 
     // Planning can't tell if the path to the destination goes through a
     // directory which was yet to be made, like `new/../in`.
-    if db.is_own_destination(&task.source, &task.to_path)? {
+    if db.is_own_destination(&config.fs, &task.source, &task.to_path)? {
         scope.result("already in place");
         return Ok(());
     }
@@ -484,12 +486,13 @@ fn run_task(
         TaskKind::Transfer { kind } => {
             let from = &task.source;
 
+            let fs = &config.fs;
             let ops = &config.file_ops;
             let is_move = matches!(kind, TransferKind::Move);
 
             let renamed = is_move
                 && (config.dry_run
-                    || db.rename_to(ops, from, &task.to_path, part_path, config.force)?);
+                    || db.rename_to(fs, ops, from, &task.to_path, part_path, config.force)?);
 
             if renamed {
                 scope.result(format_args!("{kind} from {source}{replacing}"));
@@ -501,18 +504,16 @@ fn run_task(
 
                     match kind {
                         TransferKind::Link | TransferKind::Move => {
-                            db.link_to(&config.fs, ops, from, part_path)
+                            db.link_to(fs, ops, from, part_path)
                         }
-                        TransferKind::Copy => {
-                            db.copy_to(&config.fs, ops, from, part_path).map(|()| kind)
-                        }
+                        TransferKind::Copy => db.copy_to(fs, from, part_path).map(|()| kind),
                     }
                 })?;
 
                 let mut removed = "";
 
                 if is_move && let Some(file) = db.as_file(from)? {
-                    match (ops.remove_file)(file) {
+                    match fs.remove_file(file) {
                         Ok(()) => removed = ", which was removed",
                         Err(e) => {
                             scope.warning(format_args!(
@@ -551,7 +552,7 @@ fn write_through_part<T>(
                 return Ok(written);
             }
 
-            replace(part_path, to_path, config.force)?;
+            replace(&config.fs, part_path, to_path, config.force)?;
             Ok(written)
         })
     });
@@ -585,7 +586,7 @@ fn convert(
         match meta.get(&task.source) {
             Some(meta) => step.run(|scope| -> Result<()> {
                 if !config.dry_run {
-                    meta.tag_file(to, part_path)?;
+                    meta.tag_file(&config.fs, to, part_path)?;
                 }
 
                 scope.result(format_args!("{} tags", meta.len()));
@@ -636,7 +637,7 @@ fn add_cover(
 
     scope
         .step("adding cover")
-        .run(|_| meta::add_pictures(to, &task.part_path, pictures))
+        .run(|_| meta::add_pictures(&config.fs, to, &task.part_path, pictures))
 }
 
 fn ffmpeg(
@@ -666,7 +667,7 @@ fn ffmpeg(
         .program(command.get_program(), command.get_args())
         .start();
 
-    let (output, written) = (config.run_command)(&mut command, contents.as_deref())
+    let (output, written) = (config.run_command)(&config.fs, &mut command, contents.as_deref())
         .with_context(|| Message::Running(config.ffmpeg.clone()))?;
 
     process.output(&output.stdout);
@@ -737,12 +738,16 @@ fn file_url(path: &Path) -> OsString {
 }
 
 /// How a command is run, see [`run_command`].
+///
+/// The filesystem is for tests, where what is run in place of a command writes
+/// to it. A command itself uses the real one.
 pub(crate) type RunCommand =
-    fn(&mut Command, Option<&[u8]>) -> io::Result<(Output, io::Result<()>)>;
+    fn(&Filesystem, &mut Command, Option<&[u8]>) -> io::Result<(Output, io::Result<()>)>;
 
 /// Runs `command` with what it prints captured, writing `input` to its stdin
 /// if there is any. Also returns how writing the input went.
 fn run_command(
+    _: &Filesystem,
     command: &mut Command,
     input: Option<&[u8]>,
 ) -> io::Result<(Output, io::Result<()>)> {
@@ -792,7 +797,7 @@ fn make_dir(scope: &Scope, config: &Config, path: &Path) -> Result<()> {
         return Ok(());
     };
 
-    if parent.components().next().is_none() || parent.is_dir() {
+    if parent.components().next().is_none() || config.fs.is_dir(parent) {
         return Ok(());
     }
 
@@ -803,7 +808,10 @@ fn make_dir(scope: &Scope, config: &Config, path: &Path) -> Result<()> {
             return Ok(());
         }
 
-        fs::create_dir_all(parent).with_context(|| Message::CreatingDirectory(parent.to_owned()))
+        config
+            .fs
+            .create_dir_all(parent)
+            .with_context(|| Message::CreatingDirectory(parent.to_owned()))
     })
 }
 
@@ -813,7 +821,7 @@ fn discard_part(scope: &Scope, config: &Config, part_path: &Path) {
         return;
     }
 
-    if let Err(e) = fs::remove_file(part_path)
+    if let Err(e) = config.fs.remove_file(part_path)
         && e.kind() != io::ErrorKind::NotFound
     {
         scope.warning(format_args!(
@@ -843,7 +851,7 @@ fn trash(scope: &Scope, config: &Config, tasks: &Tasks) -> Result<(usize, usize)
         let ok = task.completed
             && !task.kind.is_move()
             // As when running the task, planning might not have known.
-            && !tasks.db.is_own_destination(&task.source, &task.to_path)?;
+            && !tasks.db.is_own_destination(&config.fs, &task.source, &task.to_path)?;
 
         trashable
             .entry(file)
@@ -883,7 +891,7 @@ fn trash(scope: &Scope, config: &Config, tasks: &Tasks) -> Result<(usize, usize)
         return Ok((0, 0));
     }
 
-    if !config.trash.is_dir() {
+    if !config.fs.is_dir(&config.trash) {
         scope
             .step("creating trash directory")
             .run(|scope| -> Result<()> {
@@ -893,7 +901,9 @@ fn trash(scope: &Scope, config: &Config, tasks: &Tasks) -> Result<(usize, usize)
                     return Ok(());
                 }
 
-                fs::create_dir_all(&config.trash)
+                config
+                    .fs
+                    .create_dir_all(&config.trash)
                     .with_context(|| Message::CreatingDirectory(config.trash.clone()))
             })?;
     }
@@ -916,19 +926,11 @@ fn trash(scope: &Scope, config: &Config, tasks: &Tasks) -> Result<(usize, usize)
         }
 
         let mut index = 0;
-        let mut trash_path = free_trash_path(&config.trash, &name, &mut index, &taken)?;
+        let mut trash_path = free_trash_path(&config.fs, &config.trash, &name, &mut index, &taken)?;
 
         let result = group.task(shell::path(&path)).run(|scope| -> Result<()> {
             if !config.dry_run {
-                move_to_trash(
-                    &config.file_ops,
-                    &path,
-                    &config.trash,
-                    &name,
-                    &mut index,
-                    &taken,
-                    &mut trash_path,
-                )?;
+                move_to_trash(config, &path, &name, &mut index, &taken, &mut trash_path)?;
             }
 
             scope.result(format_args!("to {}", shell::path(&trash_path)));
@@ -962,22 +964,23 @@ fn plural(count: usize, word: &str) -> String {
 /// Where there are no hard links, the name is reserved with an empty file which
 /// the source is then renamed over.
 fn move_to_trash(
-    file_ops: &FileOps,
+    config: &Config,
     from: &Path,
-    trash: &Path,
     name: &OsStr,
     index: &mut u32,
     taken: &HashSet<PathBuf>,
     to: &mut PathBuf,
 ) -> Result<()> {
+    let fs = &config.fs;
+
     loop {
-        let (e, message) = match (file_ops.hard_link)(from, to) {
+        let (e, message) = match (config.file_ops.hard_link)(fs, from, to) {
             Ok(()) => break,
             Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
                 return Err(e).context(Message::TrashCrossesDevices);
             }
-            Err(e) if is_link_unsupported(&e) => match fs::File::create_new(&*to) {
-                Ok(_) => return rename_to_trash(file_ops, from, to),
+            Err(e) if is_link_unsupported(&e) => match fs.create_new(&*to) {
+                Ok(_) => return rename_to_trash(fs, &config.file_ops, from, to),
                 Err(e) => (e, Message::TrashReserve),
             },
             Err(e) => (e, Message::TrashLink),
@@ -987,11 +990,11 @@ fn move_to_trash(
             return Err(e).context(message);
         }
 
-        *to = free_trash_path(trash, name, index, taken)?;
+        *to = free_trash_path(fs, &config.trash, name, index, taken)?;
     }
 
-    if let Err(e) = (file_ops.remove_file)(from) {
-        let _ = fs::remove_file(&*to);
+    if let Err(e) = fs.remove_file(from) {
+        let _ = fs.remove_file(&*to);
         return Err(e).context(Message::TrashRemoveSource);
     }
 
@@ -999,15 +1002,15 @@ fn move_to_trash(
 }
 
 /// Renames `from` over the empty file at `to`, which is removed if that fails.
-fn rename_to_trash(file_ops: &FileOps, from: &Path, to: &Path) -> Result<()> {
-    let Err(e) = (file_ops.rename)(from, to) else {
+fn rename_to_trash(fs: &Filesystem, file_ops: &FileOps, from: &Path, to: &Path) -> Result<()> {
+    let Err(e) = (file_ops.rename)(fs, from, to) else {
         return Ok(());
     };
 
     // A network filesystem can report a rename which was done as failed, and
     // then this is the source.
-    if fs::symlink_metadata(from).is_ok() {
-        let _ = fs::remove_file(to);
+    if fs.symlink_metadata(from).is_ok() {
+        let _ = fs.remove_file(to);
     }
 
     let message = match e.kind() {
@@ -1021,6 +1024,7 @@ fn rename_to_trash(file_ops: &FileOps, from: &Path, to: &Path) -> Result<()> {
 /// Returns the first `name`, `stem (N).ext`, ... in `trash` starting from
 /// `index` which neither exists nor is taken by an earlier entry this run.
 fn free_trash_path(
+    fs: &Filesystem,
     trash: &Path,
     name: &OsStr,
     index: &mut u32,
@@ -1047,7 +1051,7 @@ fn free_trash_path(
             .checked_add(1)
             .with_context(|| Message::NoTrashName(name.to_owned()))?;
 
-        if !taken.contains(&candidate) && fs::symlink_metadata(&candidate).is_err() {
+        if !taken.contains(&candidate) && fs.symlink_metadata(&candidate).is_err() {
             return Ok(candidate);
         }
     }
@@ -1063,7 +1067,7 @@ fn remove_empty_dirs(scope: &Scope, config: &Config, mut gone: HashSet<PathBuf>)
     let roots = config
         .paths
         .iter()
-        .filter(|p| p.is_dir())
+        .filter(|p| config.fs.is_dir(p))
         .collect::<Vec<_>>();
 
     // Keyed by depth so that children are visited before their parents.
@@ -1098,7 +1102,7 @@ fn remove_empty_dirs(scope: &Scope, config: &Config, mut gone: HashSet<PathBuf>)
 
     for (_, dirs) in candidates.into_iter().rev() {
         for dir in dirs {
-            if roots.iter().any(|root| dir == **root) || !is_empty_dir(&dir, &gone) {
+            if roots.iter().any(|root| dir == **root) || !is_empty_dir(&config.fs, &dir, &gone) {
                 continue;
             }
 
@@ -1107,7 +1111,7 @@ fn remove_empty_dirs(scope: &Scope, config: &Config, mut gone: HashSet<PathBuf>)
                     "would remove empty directory {}",
                     shell::path(&dir)
                 ));
-            } else if let Err(e) = fs::remove_dir(&dir) {
+            } else if let Err(e) = config.fs.remove_dir(&dir) {
                 let dir = shell::path(&dir);
                 scope.warning(format_args!("Cannot remove empty directory {dir}: {e}"));
                 continue;
@@ -1124,8 +1128,8 @@ fn remove_empty_dirs(scope: &Scope, config: &Config, mut gone: HashSet<PathBuf>)
 }
 
 /// Tests if `path` is a directory with nothing in it other than `gone`.
-fn is_empty_dir(path: &Path, gone: &HashSet<PathBuf>) -> bool {
-    let Ok(entries) = fs::read_dir(path) else {
+fn is_empty_dir(fs: &Filesystem, path: &Path, gone: &HashSet<PathBuf>) -> bool {
+    let Ok(entries) = fs.read_dir(path) else {
         return false;
     };
 
@@ -1154,7 +1158,7 @@ mod tests {
     use clap::Parser;
     use fanfare::Severity;
     use fanfare::testing::{Outcome, Recorder};
-    use terrarium::{Filesystem, Real};
+    use terrarium::{Filesystem, Memory, Real};
 
     use crate::bitrates::Bitrates;
     use crate::condition::{Condition, FromCondition, ToCondition};
@@ -1170,7 +1174,7 @@ mod tests {
             bitrates: Bitrates::default(),
             conversion: Vec::new(),
             dry_run: false,
-            run_command: |_, _| Err(io::Error::from(io::ErrorKind::NotFound)),
+            run_command: |_, _, _| Err(io::Error::from(io::ErrorKind::NotFound)),
             ffmpeg: PathBuf::from("ffmpeg"),
             file_ops: FileOps::default(),
             force: false,
@@ -1374,10 +1378,29 @@ mod tests {
 
     /// A directory with a source in `in`, and an existing destination in `out`.
     struct Dir {
+        fs: Filesystem,
+        /// The filesystem, unless it is the real one.
+        memory: Option<Memory>,
         path: PathBuf,
     }
 
     impl Dir {
+        fn in_memory(source: &str, existing: &str) -> Self {
+            let memory = Memory::new();
+
+            let dir = Self {
+                fs: Filesystem::from(memory.clone()),
+                path: memory.current_dir().unwrap(),
+                memory: Some(memory),
+            };
+
+            dir.fs.create_dir_all(dir.path("in")).unwrap();
+            dir.fs.create_dir_all(dir.path("out")).unwrap();
+            dir.fs.write(dir.path(source), "new").unwrap();
+            dir.fs.write(dir.path(existing), "old").unwrap();
+            dir
+        }
+
         fn new(source: &str, existing: &str) -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -1385,7 +1408,12 @@ mod tests {
             let path = env::temp_dir().join(format!("audiovert-test-{}-{n}", process::id()));
             fs::create_dir(&path).unwrap();
 
-            let dir = Self { path };
+            let dir = Self {
+                fs: Filesystem::from(Real),
+                memory: None,
+                path,
+            };
+
             fs::create_dir(dir.path("in")).unwrap();
             fs::create_dir(dir.path("out")).unwrap();
             fs::write(dir.path(source), "new").unwrap();
@@ -1397,12 +1425,18 @@ mod tests {
             self.path.join(path)
         }
 
+        fn memory(&self) -> &Memory {
+            self.memory.as_ref().unwrap()
+        }
+
         fn read(&self, path: &str) -> String {
-            fs::read_to_string(self.path(path)).unwrap()
+            self.fs.read_to_string(self.path(path)).unwrap()
         }
 
         fn list(&self, path: &str) -> Vec<String> {
-            let mut names = fs::read_dir(self.path(path))
+            let mut names = self
+                .fs
+                .read_dir(self.path(path))
                 .unwrap()
                 .map(|e| e.unwrap().file_name().into_string().unwrap())
                 .collect::<Vec<_>>();
@@ -1424,6 +1458,7 @@ mod tests {
                     },
                 ],
                 force: true,
+                fs: self.fs.clone(),
                 meta: false,
                 paths: vec![self.path("in")],
                 to_dir: Some(self.path("out")),
@@ -1434,7 +1469,9 @@ mod tests {
 
     impl Drop for Dir {
         fn drop(&mut self) {
-            _ = fs::remove_dir_all(&self.path);
+            if self.memory.is_none() {
+                _ = fs::remove_dir_all(&self.path);
+            }
         }
     }
 
@@ -1466,8 +1503,12 @@ mod tests {
         file_arg(command.get_args().last().unwrap())
     }
 
-    fn write_output(command: &Command, status: ExitStatus) -> io::Result<(Output, io::Result<()>)> {
-        fs::write(output_path(command), "converted")?;
+    fn write_output(
+        fs: &Filesystem,
+        command: &Command,
+        status: ExitStatus,
+    ) -> io::Result<(Output, io::Result<()>)> {
+        fs.write(output_path(command), "converted")?;
 
         let output = Output {
             status,
@@ -1493,9 +1534,9 @@ mod tests {
         fs::write(dir.path("out/x.mp3.part"), "stale").unwrap();
 
         let config = Config {
-            run_command: |command, _| {
-                assert!(!output_path(command).exists());
-                write_output(command, ExitStatus::default())
+            run_command: |fs, command, _| {
+                assert!(!fs.exists(output_path(command)));
+                write_output(fs, command, ExitStatus::default())
             },
             ..dir.config()
         };
@@ -1514,7 +1555,7 @@ mod tests {
         assert_eq!(dir.read("out/x.mp3"), "old");
 
         let config = Config {
-            run_command: |command, _| write_output(command, failure()),
+            run_command: |fs, command, _| write_output(fs, command, failure()),
             ..dir.config()
         };
 
@@ -1575,13 +1616,53 @@ mod tests {
         }
     }
 
+    fn crosses(_: &Filesystem, _: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::CrossesDevices))
+    }
+
+    /// What Linux gives for a link on a filesystem without hard links.
+    fn denied(_: &Filesystem, _: &Path, _: &Path) -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    }
+
     /// What happens if the destination is on another filesystem.
     fn crosses_devices() -> FileOps {
         FileOps {
-            hard_link: |_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices)),
-            rename: |_, _| Err(io::Error::from(io::ErrorKind::CrossesDevices)),
-            ..FileOps::default()
+            hard_link: crosses,
+            rename: crosses,
         }
+    }
+
+    /// Calls `then` right before the first change to `memory` for which `when`
+    /// is true. A change which that makes fail is this one.
+    fn before_change(
+        memory: &Memory,
+        when: impl Fn(&Memory) -> bool + Send + 'static,
+        then: impl FnOnce(&Memory) + Send + 'static,
+    ) {
+        memory.later(0, |memory| {
+            if when(memory) {
+                then(memory);
+            } else {
+                before_change(memory, when, then);
+            }
+        });
+    }
+
+    /// Long enough to not be copied in one go.
+    fn long() -> String {
+        "new".repeat(10000)
+    }
+
+    /// Runs out of space once a part of [`long`] is written to `part`.
+    fn fail_midway(dir: &Dir, part: &str) {
+        let part = dir.path(part);
+
+        before_change(
+            dir.memory(),
+            move |fs| fs.metadata(&part).is_ok_and(|m| m.len() > 0),
+            |fs| _ = fs.fail(0, 1),
+        );
     }
 
     /// Runs `config`, which has a single task, and returns its result and the
@@ -1611,8 +1692,14 @@ mod tests {
         for r#move in [false, true] {
             for force in [false, true] {
                 let existing = if force { "out/x.mp3" } else { "out/y.mp3" };
-                let dir = Dir::new("in/x.mp3", existing);
-                let modified = fs::metadata(dir.path("in/x.mp3")).unwrap().modified();
+                let dir = Dir::in_memory("in/x.mp3", existing);
+
+                let source = dir.fs.metadata(dir.path("in/x.mp3")).unwrap();
+                let mut permissions = source.permissions();
+                permissions.set_readonly(true);
+                dir.fs
+                    .set_permissions(dir.path("in/x.mp3"), permissions)
+                    .unwrap();
 
                 let config = Config {
                     file_ops: crosses_devices(),
@@ -1630,55 +1717,58 @@ mod tests {
                 assert!(!dir.list("out").contains(&String::from("x.mp3.part")));
                 assert_eq!(dir.list("in").is_empty(), r#move);
 
-                let copied = fs::metadata(dir.path("out/x.mp3")).unwrap().modified();
-                assert_eq!(copied.unwrap(), modified.unwrap());
+                let copied = dir.fs.metadata(dir.path("out/x.mp3")).unwrap();
+                assert_eq!(copied.modified().unwrap(), source.modified().unwrap());
+                assert!(copied.permissions().readonly());
             }
         }
     }
 
     #[test]
     fn source_is_copied_if_it_cannot_be_hard_linked() {
-        let unsupported: [fn(&Path, &Path) -> io::Result<()>; 2] = [
-            |_, _| Err(io::Error::from(io::ErrorKind::Unsupported)),
-            // What Linux gives for a filesystem without hard links.
-            |_, _| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-        ];
-
-        for hard_link in unsupported {
+        for is_denied in [false, true] {
             for copy_fails in [false, true] {
-                let dir = Dir::new("in/x.mp3", "out/x.mp3");
+                let dir = Dir::in_memory("in/x.mp3", "out/x.mp3");
+                dir.fs.write(dir.path("in/x.mp3"), long()).unwrap();
 
-                let mut config = Config {
-                    file_ops: FileOps {
-                        hard_link,
-                        ..FileOps::default()
-                    },
-                    ..dir.config()
-                };
+                let mut config = dir.config();
+
+                if is_denied {
+                    config.file_ops.hard_link = denied;
+                } else {
+                    dir.memory().basic(true);
+                }
 
                 if copy_fails {
-                    config.file_ops.copy = copy_partly;
+                    fail_midway(&dir, "out/x.mp3.part");
                 }
 
                 assert_eq!(plan_and_write(&config, || {}), (usize::from(copy_fails), 1));
+                assert_eq!(dir.memory().fail(0, 0), copy_fails);
 
-                let expected = if copy_fails { "old" } else { "new" };
+                let expected = if copy_fails { "old" } else { &long() };
                 assert_eq!(dir.read("out/x.mp3"), expected);
                 assert_eq!(dir.list("out"), ["x.mp3"]);
-                assert_eq!(dir.read("in/x.mp3"), "new");
+                assert_eq!(dir.read("in/x.mp3"), long());
             }
         }
     }
 
     #[test]
     fn copied_source_which_cannot_be_removed_is_reported() {
-        let dir = Dir::new("in/x.mp3", "out/x.mp3");
+        let dir = Dir::in_memory("in/x.mp3", "out/x.mp3");
+        let copied = dir.path("out/x.mp3");
+
+        // Once the copy is renamed, what is left of its partial file is removed
+        // first, and then the source.
+        before_change(
+            dir.memory(),
+            move |fs| fs.read(&copied).is_ok_and(|copied| copied == b"new"),
+            |fs| _ = fs.fail(1, 1),
+        );
 
         let config = Config {
-            file_ops: FileOps {
-                remove_file: |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-                ..crosses_devices()
-            },
+            file_ops: crosses_devices(),
             r#move: true,
             ..dir.config()
         };
@@ -1693,38 +1783,33 @@ mod tests {
         assert_eq!(dir.list("out"), ["x.mp3"]);
     }
 
-    fn copy_partly(reader: &mut dyn io::Read, writer: &mut fs::File) -> io::Result<u64> {
-        io::copy(&mut io::Read::take(reader, 1), writer)?;
-        Err(io::Error::from(io::ErrorKind::StorageFull))
-    }
-
     #[test]
     fn copy_which_fails_midway_leaves_nothing_behind() {
         for r#move in [false, true] {
             for force in [false, true] {
                 let existing = if force { "out/x.mp3" } else { "out/y.mp3" };
-                let dir = Dir::new("in/x.mp3", existing);
+                let dir = Dir::in_memory("in/x.mp3", existing);
+                dir.fs.write(dir.path("in/x.mp3"), long()).unwrap();
+                fail_midway(&dir, "out/x.mp3.part");
 
                 let config = Config {
-                    file_ops: FileOps {
-                        copy: copy_partly,
-                        ..crosses_devices()
-                    },
+                    file_ops: crosses_devices(),
                     force,
                     r#move,
                     ..dir.config()
                 };
 
                 assert_eq!(plan_and_write(&config, || {}), (1, 1));
+                assert!(dir.memory().fail(0, 0));
                 assert_eq!(dir.read(existing), "old");
                 assert_eq!(dir.list("out").len(), 1);
-                assert_eq!(dir.read("in/x.mp3"), "new");
+                assert_eq!(dir.read("in/x.mp3"), long());
             }
         }
     }
 
     #[test]
-    fn archive_copy_which_fails_midway_leaves_nothing_behind() {
+    fn archive_copy_which_fails_leaves_nothing_behind() {
         // A zip archive of `x.mp3`, which contains "new".
         const ZIP: &[u8] = b"\
         PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00!\x00ED\xe3k\x03\x00\x00\x00\x03\x00\x00\x00\x05\x00\x00\x00x.mp3new\
@@ -1734,43 +1819,49 @@ mod tests {
 
         for (fails, force) in [(true, false), (true, true), (false, false), (false, true)] {
             let existing = if force { "out/z/x.mp3" } else { "out/z/y.mp3" };
-            let dir = Dir::new("in/z.zip", "out/y.mp3");
-            fs::write(dir.path("in/z.zip"), ZIP).unwrap();
-            fs::create_dir(dir.path("out/z")).unwrap();
-            fs::write(dir.path(existing), "old").unwrap();
+            let dir = Dir::in_memory("in/z.zip", "out/y.mp3");
+            dir.fs.write(dir.path("in/z.zip"), ZIP).unwrap();
+            dir.fs.create_dir_all(dir.path("out/z")).unwrap();
+            dir.fs.write(dir.path(existing), "old").unwrap();
 
-            let mut config = Config {
+            let config = Config {
                 force,
                 ..dir.config()
             };
 
             if fails {
-                config.file_ops.copy = copy_partly;
+                // The entry is written in one go, after its file is made.
+                let part = dir.path("out/z/x.mp3.part");
+                before_change(
+                    dir.memory(),
+                    move |fs| fs.exists(&part),
+                    |fs| _ = fs.fail(0, 1),
+                );
             }
 
             assert_eq!(plan_and_write(&config, || {}), (usize::from(fails), 1));
+            assert_eq!(dir.memory().fail(0, 0), fails);
 
             if fails {
                 assert_eq!(dir.read(existing), "old");
                 assert_eq!(dir.list("out/z").len(), 1);
             } else {
                 assert_eq!(dir.read("out/z/x.mp3"), "new");
-                assert!(!dir.path("out/z/x.mp3.part").exists());
+                assert!(!dir.fs.exists(dir.path("out/z/x.mp3.part")));
             }
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinked_source_is_resolved() {
-        use std::os::unix::fs::symlink;
-
         for crosses in [false, true] {
             for r#move in [false, true] {
-                let dir = Dir::new("in/y.txt", "out/y.mp3");
-                fs::create_dir(dir.path("store")).unwrap();
-                fs::write(dir.path("store/x.mp3"), "stored").unwrap();
-                symlink("../store/x.mp3", dir.path("in/x.mp3")).unwrap();
+                let dir = Dir::in_memory("in/y.txt", "out/y.mp3");
+                dir.fs.create_dir_all(dir.path("store")).unwrap();
+                dir.fs.write(dir.path("store/x.mp3"), "stored").unwrap();
+
+                let target = Path::new("..").join("store").join("x.mp3");
+                dir.fs.symlink(target, dir.path("in/x.mp3")).unwrap();
 
                 let config = Config {
                     file_ops: if crosses {
@@ -1784,7 +1875,7 @@ mod tests {
 
                 assert_eq!(plan_and_write(&config, || {}), (0, 1));
 
-                let metadata = fs::symlink_metadata(dir.path("out/x.mp3")).unwrap();
+                let metadata = dir.fs.symlink_metadata(dir.path("out/x.mp3")).unwrap();
                 assert!(metadata.is_file());
                 assert_eq!(dir.read("out/x.mp3"), "stored");
                 assert_eq!(dir.list("out"), ["x.mp3", "y.mp3"]);
@@ -1835,7 +1926,9 @@ mod tests {
                     let dir = Dir::new(source, "out/y.mp3");
 
                     let config = Config {
-                        run_command: |command, _| write_output(command, ExitStatus::default()),
+                        run_command: |fs, command, _| {
+                            write_output(fs, command, ExitStatus::default())
+                        },
                         force,
                         r#move,
                         ..dir.config()
@@ -1874,7 +1967,7 @@ mod tests {
 
     /// Converts to mp3 by writing "converted" in place of running ffmpeg.
     fn run_all(mut config: Config) {
-        config.run_command = |command, _| write_output(command, ExitStatus::default());
+        config.run_command = |fs, command, _| write_output(fs, command, ExitStatus::default());
 
         let recorder = Recorder::new();
 
@@ -1951,10 +2044,10 @@ mod tests {
     /// Moves flac files and converts them to mp3.
     fn move_and_convert(dir: &Dir) -> Config {
         let mut config = Config {
-            run_command: |command, _| {
+            run_command: |fs, command, _| {
                 let mut args = command.get_args().skip_while(|arg| *arg != "-i");
-                assert!(file_arg(args.nth(1).unwrap()).exists());
-                write_output(command, ExitStatus::default())
+                assert!(fs.exists(file_arg(args.nth(1).unwrap())));
+                write_output(fs, command, ExitStatus::default())
             },
             r#move: true,
             ..dir.config()
@@ -1982,7 +2075,7 @@ mod tests {
             fs::write(dir.path("in/z.mp3"), "other").unwrap();
 
             let config = Config {
-                run_command: |command, _| write_output(command, failure()),
+                run_command: |fs, command, _| write_output(fs, command, failure()),
                 trash_source,
                 trash: dir.path("trash"),
                 ..move_and_convert(&dir)
@@ -2066,27 +2159,13 @@ mod tests {
         }
     }
 
-    type LinkOrRename = fn(&Path, &Path) -> io::Result<()>;
-
-    fn unsupported(_: &Path, _: &Path) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::Unsupported))
-    }
-
-    fn denied(_: &Path, _: &Path) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::PermissionDenied))
-    }
-
-    fn crosses(_: &Path, _: &Path) -> io::Result<()> {
-        Err(io::Error::from(io::ErrorKind::CrossesDevices))
-    }
-
     /// Converts `in/x.flac` and trashes it, and returns the error if any.
     fn convert_and_trash(dir: &Dir, file_ops: FileOps) -> Option<String> {
-        fs::create_dir(dir.path("trash")).unwrap();
-        fs::write(dir.path("trash/x.flac"), "trashed").unwrap();
+        dir.fs.create_dir_all(dir.path("trash")).unwrap();
+        dir.fs.write(dir.path("trash/x.flac"), "trashed").unwrap();
 
         let config = Config {
-            run_command: |command, _| write_output(command, ExitStatus::default()),
+            run_command: |fs, command, _| write_output(fs, command, ExitStatus::default()),
             file_ops,
             trash_source: true,
             trash: dir.path("trash"),
@@ -2104,13 +2183,15 @@ mod tests {
 
     #[test]
     fn source_is_trashed_without_hard_links() {
-        for hard_link in [unsupported as LinkOrRename, denied] {
-            let dir = Dir::new("in/x.flac", "out/y.mp3");
+        for is_denied in [false, true] {
+            let dir = Dir::in_memory("in/x.flac", "out/y.mp3");
+            let mut file_ops = FileOps::default();
 
-            let file_ops = FileOps {
-                hard_link,
-                ..FileOps::default()
-            };
+            if is_denied {
+                file_ops.hard_link = denied;
+            } else {
+                dir.memory().basic(true);
+            }
 
             assert_eq!(convert_and_trash(&dir, file_ops), None);
             assert!(dir.list("in").is_empty());
@@ -2121,16 +2202,16 @@ mod tests {
 
     #[test]
     fn name_taken_in_the_trash_is_not_replaced() {
-        let dir = Dir::new("in/x.flac", "out/y.mp3");
+        let dir = Dir::in_memory("in/x.flac", "out/y.mp3");
 
         let file_ops = FileOps {
             // Something else takes the name which was free just before.
-            hard_link: |from, to| {
+            hard_link: |fs, from, to| {
                 if to.ends_with("x (1).flac") {
-                    fs::write(to, "other")?;
+                    fs.write(to, "other")?;
                 }
 
-                unsupported(from, to)
+                denied(fs, from, to)
             },
             ..FileOps::default()
         };
@@ -2142,29 +2223,48 @@ mod tests {
         assert_eq!(dir.read("trash/x (2).flac"), "new");
     }
 
+    /// Has no hard links, and calls `then` right before the source is renamed
+    /// over the name which was reserved for it in the trash.
+    fn before_trash_rename(dir: &Dir, then: impl FnOnce(&Memory) + Send + 'static) {
+        let reserved = dir.path("trash/x (1).flac");
+        dir.memory().basic(true);
+        before_change(dir.memory(), move |fs| fs.exists(&reserved), then);
+    }
+
     #[test]
     fn source_which_cannot_be_trashed_is_kept() {
-        let cases: [(LinkOrRename, LinkOrRename); 3] = [
-            (unsupported, denied),
-            (unsupported, crosses),
+        let link_crosses = FileOps {
+            hard_link: crosses,
+            ..FileOps::default()
+        };
+
+        let rename_crosses = FileOps {
+            rename: crosses,
+            ..FileOps::default()
+        };
+
+        let cases = [
+            (FileOps::default(), true),
+            (rename_crosses, false),
             // This is not worked around by renaming.
-            (crosses, FileOps::default().rename),
+            (link_crosses, false),
         ];
 
-        for (hard_link, rename) in cases {
-            let dir = Dir::new("in/x.flac", "out/y.mp3");
+        for (file_ops, rename_fails) in cases {
+            let dir = Dir::in_memory("in/x.flac", "out/y.mp3");
 
-            let file_ops = FileOps {
-                hard_link,
-                rename,
-                ..FileOps::default()
-            };
+            before_trash_rename(&dir, move |fs| {
+                if rename_fails {
+                    _ = fs.fail(0, 1);
+                }
+            });
 
             assert_eq!(
                 convert_and_trash(&dir, file_ops).as_deref(),
                 Some("1 of 1 files could not be trashed")
             );
 
+            assert_eq!(dir.memory().fail(0, 0), rename_fails);
             assert_eq!(dir.read("in/x.flac"), "new");
             assert_eq!(dir.list("trash"), ["x.flac"]);
         }
@@ -2172,18 +2272,18 @@ mod tests {
 
     #[test]
     fn source_is_kept_in_the_trash_if_its_rename_is_reported_as_failed() {
-        let dir = Dir::new("in/x.flac", "out/y.mp3");
+        let dir = Dir::in_memory("in/x.flac", "out/y.mp3");
+        let from = dir.path("in/x.flac");
+        let to = dir.path("trash/x (1).flac");
 
-        let file_ops = FileOps {
-            hard_link: unsupported,
-            rename: |from, to| {
-                fs::rename(from, to)?;
-                Err(io::Error::other("lost the reply"))
-            },
-            ..FileOps::default()
-        };
+        before_trash_rename(&dir, move |fs| {
+            fs.rename(from, to).unwrap();
+            _ = fs.fail(0, 1);
+        });
 
-        assert!(convert_and_trash(&dir, file_ops).is_some());
+        assert!(convert_and_trash(&dir, FileOps::default()).is_some());
+        assert!(dir.memory().fail(0, 0));
+        assert!(dir.list("in").is_empty());
         assert_eq!(dir.read("trash/x (1).flac"), "new");
     }
 
@@ -2437,7 +2537,7 @@ mod tests {
 
     /// Runs with ffmpeg replaced, returning the notes.
     fn run_noted(mut config: Config) -> Vec<String> {
-        config.run_command = |command, _| write_output(command, ExitStatus::default());
+        config.run_command = |fs, command, _| write_output(fs, command, ExitStatus::default());
 
         let recorder = Recorder::new();
         run(&recorder, &config).unwrap();

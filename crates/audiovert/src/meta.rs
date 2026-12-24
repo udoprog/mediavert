@@ -1,16 +1,18 @@
-use core::fmt::Write;
+use core::fmt::Write as _;
 
 use std::borrow::Cow;
-use std::io::Cursor;
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use jiff::civil::Date;
 use lofty::config::WriteOptions;
+use lofty::error::{FileEncodingError, FileParseError};
 use lofty::file::{AudioFile, FileType, TaggedFile, TaggedFileExt};
+use lofty::io::{Length, Truncate};
 use lofty::picture::Picture;
 use lofty::probe::Probe;
 use lofty::tag::{ItemKey, ItemValue, Tag, TagExt, TagItem, TagType};
-use terrarium::Filesystem;
+use terrarium::{File, Filesystem, OpenOptions};
 
 use crate::config::{Db, Source};
 use crate::error::{Context, Message, Result};
@@ -390,7 +392,8 @@ impl Meta {
         let file = match source {
             Source::File { file } => {
                 let path = db.file(*file)?;
-                lofty::read_from_path(path)
+                probe(fs, path)
+                    .and_then(Probe::read)
                     .with_context(|| Message::ReadingAudio(path.to_path_buf()))?
             }
             Source::Archive { archive, path } => {
@@ -427,16 +430,16 @@ impl Meta {
         }
     }
 
-    pub(crate) fn tag_file(&self, to: Format, path: &Path) -> Result<()> {
+    pub(crate) fn tag_file(&self, fs: &Filesystem, to: Format, path: &Path) -> Result<()> {
         let Some(source_tag) = tag_to_copy(self.file.tags(), self.file.primary_tag_type()) else {
             return Ok(());
         };
 
-        let mut existing = open(to, path)?;
+        let mut existing = open(fs, to, path)?;
         let tag = copy_tag(source_tag, existing.primary_tag_type());
         existing.clear();
         existing.insert_tag(tag);
-        save(&existing, path)
+        save(fs, &existing, path)
     }
 
     /// The pictures of the first tag which has any.
@@ -450,8 +453,13 @@ impl Meta {
 }
 
 /// Add `pictures` to the tags which the converted file at `path` already has.
-pub(crate) fn add_pictures(to: Format, path: &Path, pictures: &[Picture]) -> Result<()> {
-    let mut file = open(to, path)?;
+pub(crate) fn add_pictures(
+    fs: &Filesystem,
+    to: Format,
+    path: &Path,
+    pictures: &[Picture],
+) -> Result<()> {
+    let mut file = open(fs, to, path)?;
     let tag_type = file.primary_tag_type();
     let mut tag = file.remove(tag_type).unwrap_or_else(|| Tag::new(tag_type));
 
@@ -461,22 +469,80 @@ pub(crate) fn add_pictures(to: Format, path: &Path, pictures: &[Picture]) -> Res
 
     file.clear();
     file.insert_tag(tag);
-    save(&file, path)
+    save(fs, &file, path)
 }
 
-fn open(format: Format, path: &Path) -> Result<TaggedFile> {
-    Probe::open(path)
+/// Like [`Probe::open`], which only opens what is on the real disk.
+fn probe(fs: &Filesystem, path: &Path) -> Result<Probe<BufReader<File>>, FileParseError> {
+    let probe = Probe::new(BufReader::new(fs.open(path)?));
+
+    Ok(match FileType::from_path(path) {
+        Some(file_type) => probe.set_file_type(file_type),
+        None => probe,
+    })
+}
+
+fn open(fs: &Filesystem, format: Format, path: &Path) -> Result<TaggedFile> {
+    probe(fs, path)
         .with_context(|| Message::OpeningAudio(path.to_owned()))?
         .set_file_type(format_file_type(format))
         .read()
         .with_context(|| Message::OpeningAudio(path.to_owned()))
 }
 
-fn save(file: &TaggedFile, path: &Path) -> Result<()> {
+fn save(fs: &Filesystem, file: &TaggedFile, path: &Path) -> Result<()> {
     let mut options = WriteOptions::default();
     options.use_id3v23(true);
-    file.save_to_path(path, options)
+
+    fs.open_with(path, OpenOptions::new().read(true).write(true))
+        .map_err(FileEncodingError::from)
+        .and_then(|to| file.save_to(&mut TagFile { file: to }, options))
         .with_context(|| Message::SavingTags(path.to_owned()))
+}
+
+/// A file which lofty can save tags to.
+struct TagFile {
+    file: File,
+}
+
+impl Read for TagFile {
+    #[inline]
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.file.read(buf)
+    }
+}
+
+impl Write for TagFile {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.file.write(buf)
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
+
+impl Seek for TagFile {
+    #[inline]
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+impl Truncate for TagFile {
+    #[inline]
+    fn truncate(&mut self, new_len: u64) -> io::Result<()> {
+        self.file.set_len(new_len)
+    }
+}
+
+impl Length for TagFile {
+    #[inline]
+    fn len(&self) -> io::Result<u64> {
+        Ok(self.file.metadata()?.len())
+    }
 }
 
 /// Copy `source` to a tag of type `to`, without the items which `to` has no key for.
@@ -604,14 +670,19 @@ fn repr_tag_type(ty: TagType) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Component, PathBuf};
+    use std::path::{Component, Path, PathBuf};
 
+    use lofty::file::TaggedFileExt;
     use lofty::picture::{MimeType, Picture, PictureType};
     use lofty::tag::{ItemKey, ItemValue, Tag, TagItem, TagType};
+    use terrarium::{Filesystem, Memory};
+
+    use crate::config::{Db, Source};
+    use crate::format::Format;
 
     use super::{
-        MAX_COMPONENT_LEN, Parts, by_preference, copy_tag, parse_pair, parse_year, push_sanitized,
-        sanitize, tag_to_copy,
+        MAX_COMPONENT_LEN, Meta, Parts, add_pictures, by_preference, copy_tag, open, parse_pair,
+        parse_year, push_sanitized, sanitize, save, tag_to_copy,
     };
 
     fn tag(ty: TagType, items: &[(ItemKey, &str)]) -> Tag {
@@ -636,6 +707,66 @@ mod tests {
         let mut path = PathBuf::new();
         parts.append_to(&mut path);
         Ok(path)
+    }
+
+    /// A wav file without tags, of a moment of silence.
+    fn wav() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend(b"RIFF");
+        out.extend(196u32.to_le_bytes());
+        out.extend(b"WAVEfmt ");
+        out.extend(16u32.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(1u16.to_le_bytes());
+        out.extend(8000u32.to_le_bytes());
+        out.extend(16000u32.to_le_bytes());
+        out.extend(2u16.to_le_bytes());
+        out.extend(16u16.to_le_bytes());
+        out.extend(b"data");
+        out.extend(160u32.to_le_bytes());
+        out.extend([0; 160]);
+        out
+    }
+
+    #[test]
+    fn tags_are_written_and_read_in_memory() {
+        let memory = Memory::new();
+        memory.put("/a.wav", &wav()).unwrap();
+        memory.put("/b.wav", &wav()).unwrap();
+        let fs = Filesystem::from(memory);
+
+        let mut db = Db::new();
+
+        let mut read = |path: &str| {
+            let file = db.push_file(PathBuf::from(path));
+            Meta::read(&fs, &Source::File { file }, &db).unwrap()
+        };
+
+        assert_eq!(read("/a.wav").len(), 0);
+
+        let picture = Picture::unchecked(vec![1; 1000])
+            .pic_type(PictureType::CoverFront)
+            .mime_type(MimeType::Png)
+            .build();
+
+        let path = Path::new("/a.wav");
+        let mut file = open(&fs, Format::Wav, path).unwrap();
+        file.insert_tag(tag(TagType::Id3v2, &[(ItemKey::TrackTitle, "Title")]));
+        save(&fs, &file, path).unwrap();
+        add_pictures(&fs, Format::Wav, path, &[picture]).unwrap();
+
+        let tagged = read("/a.wav");
+        assert_eq!(tagged.pictures().len(), 1);
+
+        tagged
+            .tag_file(&fs, Format::Wav, Path::new("/b.wav"))
+            .unwrap();
+
+        let copied = read("/b.wav");
+        assert_eq!(copied.pictures().len(), 1);
+
+        let title = copied.file.tags()[0].get_string(ItemKey::TrackTitle);
+        assert_eq!(title, Some("Title"));
     }
 
     #[test]
