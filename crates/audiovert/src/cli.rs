@@ -1151,14 +1151,13 @@ mod tests {
     use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
     use std::process::{Command, ExitStatus, Output};
-    use std::sync::atomic::{AtomicU32, Ordering};
     use std::{env, fs, io, process};
 
     use archive::Archive;
     use clap::Parser;
     use fanfare::Severity;
     use fanfare::testing::{Outcome, Recorder};
-    use terrarium::{Filesystem, Memory, Real};
+    use terrarium::{Filesystem, Memory};
 
     use crate::bitrates::Bitrates;
     use crate::condition::{Condition, FromCondition, ToCondition};
@@ -1179,7 +1178,7 @@ mod tests {
             file_ops: FileOps::default(),
             force: false,
             forced_bitrates: Default::default(),
-            fs: Filesystem::from(Real),
+            fs: Filesystem::from(Memory::new()),
             keep_going: false,
             meta_dump_error: false,
             meta_dump: false,
@@ -1376,22 +1375,29 @@ mod tests {
         );
     }
 
-    /// A directory with a source in `in`, and an existing destination in `out`.
+    /// A filesystem in memory with a source in `in`, and an existing destination
+    /// in `out`.
     struct Dir {
         fs: Filesystem,
-        /// The filesystem, unless it is the real one.
-        memory: Option<Memory>,
-        path: PathBuf,
+        memory: Memory,
+        root: PathBuf,
+        /// The paths to search, which is `in` to begin with.
+        paths: Vec<PathBuf>,
     }
 
     impl Dir {
-        fn in_memory(source: &str, existing: &str) -> Self {
-            let memory = Memory::new();
+        fn new(source: &str, existing: &str) -> Self {
+            Self::new_in(Memory::new(), source, existing)
+        }
+
+        fn new_in(memory: Memory, source: &str, existing: &str) -> Self {
+            let root = memory.current_dir().unwrap();
 
             let dir = Self {
                 fs: Filesystem::from(memory.clone()),
-                path: memory.current_dir().unwrap(),
-                memory: Some(memory),
+                memory,
+                paths: vec![root.join("in")],
+                root,
             };
 
             dir.fs.create_dir_all(dir.path("in")).unwrap();
@@ -1401,32 +1407,11 @@ mod tests {
             dir
         }
 
-        fn new(source: &str, existing: &str) -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let path = env::temp_dir().join(format!("audiovert-test-{}-{n}", process::id()));
-            fs::create_dir(&path).unwrap();
-
-            let dir = Self {
-                fs: Filesystem::from(Real),
-                memory: None,
-                path,
-            };
-
-            fs::create_dir(dir.path("in")).unwrap();
-            fs::create_dir(dir.path("out")).unwrap();
-            fs::write(dir.path(source), "new").unwrap();
-            fs::write(dir.path(existing), "old").unwrap();
-            dir
-        }
-
+        /// The path of `path`, which is separated by `/` on any platform.
         fn path(&self, path: &str) -> PathBuf {
-            self.path.join(path)
-        }
-
-        fn memory(&self) -> &Memory {
-            self.memory.as_ref().unwrap()
+            let mut out = self.root.clone();
+            out.extend(path.split('/'));
+            out
         }
 
         fn read(&self, path: &str) -> String {
@@ -1460,17 +1445,9 @@ mod tests {
                 force: true,
                 fs: self.fs.clone(),
                 meta: false,
-                paths: vec![self.path("in")],
+                paths: self.paths.clone(),
                 to_dir: Some(self.path("out")),
                 ..config()
-            }
-        }
-    }
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            if self.memory.is_none() {
-                _ = fs::remove_dir_all(&self.path);
             }
         }
     }
@@ -1531,7 +1508,7 @@ mod tests {
     #[test]
     fn forced_conversion_replaces_destination() {
         let dir = Dir::new("in/x.flac", "out/x.mp3");
-        fs::write(dir.path("out/x.mp3.part"), "stale").unwrap();
+        dir.fs.write(dir.path("out/x.mp3.part"), "stale").unwrap();
 
         let config = Config {
             run_command: |fs, command, _| {
@@ -1587,7 +1564,7 @@ mod tests {
                 ..dir.config()
             };
 
-            let remove = || fs::remove_file(dir.path("in/x.mp3")).unwrap();
+            let remove = || dir.fs.remove_file(dir.path("in/x.mp3")).unwrap();
             assert_eq!(plan_and_write(&config, remove), (1, 1));
             assert_eq!(dir.read("out/x.mp3"), "old");
             assert_eq!(dir.list("out"), ["x.mp3"]);
@@ -1600,8 +1577,10 @@ mod tests {
             let dir = Dir::new("in/x.mp3", "out/x.mp3");
 
             if linked {
-                fs::remove_file(dir.path("out/x.mp3")).unwrap();
-                fs::hard_link(dir.path("in/x.mp3"), dir.path("out/x.mp3")).unwrap();
+                dir.fs.remove_file(dir.path("out/x.mp3")).unwrap();
+                dir.fs
+                    .hard_link(dir.path("in/x.mp3"), dir.path("out/x.mp3"))
+                    .unwrap();
             }
 
             let config = Config {
@@ -1659,7 +1638,7 @@ mod tests {
         let part = dir.path(part);
 
         before_change(
-            dir.memory(),
+            &dir.memory,
             move |fs| fs.metadata(&part).is_ok_and(|m| m.len() > 0),
             |fs| _ = fs.fail(0, 1),
         );
@@ -1692,7 +1671,7 @@ mod tests {
         for r#move in [false, true] {
             for force in [false, true] {
                 let existing = if force { "out/x.mp3" } else { "out/y.mp3" };
-                let dir = Dir::in_memory("in/x.mp3", existing);
+                let dir = Dir::new("in/x.mp3", existing);
 
                 let source = dir.fs.metadata(dir.path("in/x.mp3")).unwrap();
                 let mut permissions = source.permissions();
@@ -1728,7 +1707,7 @@ mod tests {
     fn source_is_copied_if_it_cannot_be_hard_linked() {
         for is_denied in [false, true] {
             for copy_fails in [false, true] {
-                let dir = Dir::in_memory("in/x.mp3", "out/x.mp3");
+                let dir = Dir::new("in/x.mp3", "out/x.mp3");
                 dir.fs.write(dir.path("in/x.mp3"), long()).unwrap();
 
                 let mut config = dir.config();
@@ -1736,7 +1715,7 @@ mod tests {
                 if is_denied {
                     config.file_ops.hard_link = denied;
                 } else {
-                    dir.memory().basic(true);
+                    dir.memory.basic(true);
                 }
 
                 if copy_fails {
@@ -1744,7 +1723,7 @@ mod tests {
                 }
 
                 assert_eq!(plan_and_write(&config, || {}), (usize::from(copy_fails), 1));
-                assert_eq!(dir.memory().fail(0, 0), copy_fails);
+                assert_eq!(dir.memory.fail(0, 0), copy_fails);
 
                 let expected = if copy_fails { "old" } else { &long() };
                 assert_eq!(dir.read("out/x.mp3"), expected);
@@ -1756,13 +1735,13 @@ mod tests {
 
     #[test]
     fn copied_source_which_cannot_be_removed_is_reported() {
-        let dir = Dir::in_memory("in/x.mp3", "out/x.mp3");
+        let dir = Dir::new("in/x.mp3", "out/x.mp3");
         let copied = dir.path("out/x.mp3");
 
         // Once the copy is renamed, what is left of its partial file is removed
         // first, and then the source.
         before_change(
-            dir.memory(),
+            &dir.memory,
             move |fs| fs.read(&copied).is_ok_and(|copied| copied == b"new"),
             |fs| _ = fs.fail(1, 1),
         );
@@ -1788,7 +1767,7 @@ mod tests {
         for r#move in [false, true] {
             for force in [false, true] {
                 let existing = if force { "out/x.mp3" } else { "out/y.mp3" };
-                let dir = Dir::in_memory("in/x.mp3", existing);
+                let dir = Dir::new("in/x.mp3", existing);
                 dir.fs.write(dir.path("in/x.mp3"), long()).unwrap();
                 fail_midway(&dir, "out/x.mp3.part");
 
@@ -1800,7 +1779,7 @@ mod tests {
                 };
 
                 assert_eq!(plan_and_write(&config, || {}), (1, 1));
-                assert!(dir.memory().fail(0, 0));
+                assert!(dir.memory.fail(0, 0));
                 assert_eq!(dir.read(existing), "old");
                 assert_eq!(dir.list("out").len(), 1);
                 assert_eq!(dir.read("in/x.mp3"), long());
@@ -1819,7 +1798,7 @@ mod tests {
 
         for (fails, force) in [(true, false), (true, true), (false, false), (false, true)] {
             let existing = if force { "out/z/x.mp3" } else { "out/z/y.mp3" };
-            let dir = Dir::in_memory("in/z.zip", "out/y.mp3");
+            let dir = Dir::new("in/z.zip", "out/y.mp3");
             dir.fs.write(dir.path("in/z.zip"), ZIP).unwrap();
             dir.fs.create_dir_all(dir.path("out/z")).unwrap();
             dir.fs.write(dir.path(existing), "old").unwrap();
@@ -1833,14 +1812,14 @@ mod tests {
                 // The entry is written in one go, after its file is made.
                 let part = dir.path("out/z/x.mp3.part");
                 before_change(
-                    dir.memory(),
+                    &dir.memory,
                     move |fs| fs.exists(&part),
                     |fs| _ = fs.fail(0, 1),
                 );
             }
 
             assert_eq!(plan_and_write(&config, || {}), (usize::from(fails), 1));
-            assert_eq!(dir.memory().fail(0, 0), fails);
+            assert_eq!(dir.memory.fail(0, 0), fails);
 
             if fails {
                 assert_eq!(dir.read(existing), "old");
@@ -1856,7 +1835,7 @@ mod tests {
     fn symlinked_source_is_resolved() {
         for crosses in [false, true] {
             for r#move in [false, true] {
-                let dir = Dir::in_memory("in/y.txt", "out/y.mp3");
+                let dir = Dir::new("in/y.txt", "out/y.mp3");
                 dir.fs.create_dir_all(dir.path("store")).unwrap();
                 dir.fs.write(dir.path("store/x.mp3"), "stored").unwrap();
 
@@ -1885,17 +1864,16 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn dangling_destination_is_only_replaced_by_force() {
-        use std::os::unix::fs::symlink;
-
         for source in ["in/x.flac", "in/x.mp3"] {
             for r#move in [false, true] {
                 for force in [false, true] {
                     let dir = Dir::new(source, "out/y.mp3");
-                    fs::create_dir(dir.path("trash")).unwrap();
-                    symlink("missing.mp3", dir.path("out/x.mp3")).unwrap();
+                    dir.fs.create_dir_all(dir.path("trash")).unwrap();
+                    dir.fs
+                        .symlink("missing.mp3", dir.path("out/x.mp3"))
+                        .unwrap();
 
                     run_all(Config {
                         force,
@@ -1905,14 +1883,16 @@ mod tests {
                         ..dir.config()
                     });
 
-                    let is_symlink = fs::symlink_metadata(dir.path("out/x.mp3"))
+                    let is_symlink = dir
+                        .fs
+                        .symlink_metadata(dir.path("out/x.mp3"))
                         .unwrap()
                         .is_symlink();
 
                     assert_eq!(is_symlink, !force);
                     assert_eq!(dir.list("out"), ["x.mp3", "y.mp3"]);
                     // The source is all there is, so it must not be trashed.
-                    assert_eq!(dir.path(source).exists(), !force);
+                    assert_eq!(dir.fs.exists(dir.path(source)), !force);
                 }
             }
         }
@@ -1934,7 +1914,7 @@ mod tests {
                         ..dir.config()
                     };
 
-                    let make = || fs::write(dir.path("out/x.mp3"), "made").unwrap();
+                    let make = || dir.fs.write(dir.path("out/x.mp3"), "made").unwrap();
                     let failed = usize::from(!force);
                     assert_eq!(plan_and_write(&config, make), (failed, 1));
                     assert_eq!(dir.read("out/x.mp3") == "made", !force);
@@ -1952,7 +1932,7 @@ mod tests {
     fn dry_run_changes_nothing() {
         for source in ["in/x.flac", "in/x.mp3"] {
             let dir = Dir::new(source, "out/x.mp3");
-            fs::write(dir.path("out/x.mp3.part"), "stale").unwrap();
+            dir.fs.write(dir.path("out/x.mp3.part"), "stale").unwrap();
 
             let config = Config {
                 dry_run: true,
@@ -1980,7 +1960,7 @@ mod tests {
     #[test]
     fn source_is_its_own_destination() {
         let dir = Dir::new("in/x.mp3", "out/y.mp3");
-        fs::create_dir(dir.path("trash")).unwrap();
+        dir.fs.create_dir_all(dir.path("trash")).unwrap();
 
         for to_dir in ["in", "out/../in"] {
             for (force, r#move) in [(false, false), (true, false), (true, true)] {
@@ -2005,7 +1985,7 @@ mod tests {
     #[test]
     fn source_is_kept_if_destination_path_is_made_by_the_run() {
         let dir = Dir::new("in/x.mp3", "out/y.mp3");
-        fs::create_dir(dir.path("trash")).unwrap();
+        dir.fs.create_dir_all(dir.path("trash")).unwrap();
 
         run_all(Config {
             to_dir: Some(dir.path("new/../in")),
@@ -2071,8 +2051,8 @@ mod tests {
     fn source_is_not_moved_if_converting_it_fails() {
         for trash_source in [false, true] {
             let dir = Dir::new("in/x.flac", "out/y.mp3");
-            fs::create_dir(dir.path("trash")).unwrap();
-            fs::write(dir.path("in/z.mp3"), "other").unwrap();
+            dir.fs.create_dir_all(dir.path("trash")).unwrap();
+            dir.fs.write(dir.path("in/z.mp3"), "other").unwrap();
 
             let config = Config {
                 run_command: |fs, command, _| write_output(fs, command, failure()),
@@ -2114,7 +2094,7 @@ mod tests {
     fn source_is_not_moved_if_another_output_is_not_planned() {
         let dir = Dir::new("in/x.flac", "out/y.mp3");
         // Has the same output, and might be walked before or after the other.
-        fs::write(dir.path("in/x.wav"), "wav").unwrap();
+        dir.fs.write(dir.path("in/x.wav"), "wav").unwrap();
 
         let mut config = move_and_convert(&dir);
 
@@ -2133,7 +2113,7 @@ mod tests {
     fn same_rule_keeps_source_from_trash() {
         for same in [false, true] {
             let dir = Dir::new("in/x.flac", "out/y.mp3");
-            fs::create_dir(dir.path("trash")).unwrap();
+            dir.fs.create_dir_all(dir.path("trash")).unwrap();
 
             let mut config = Config {
                 to_dir: None,
@@ -2184,13 +2164,13 @@ mod tests {
     #[test]
     fn source_is_trashed_without_hard_links() {
         for is_denied in [false, true] {
-            let dir = Dir::in_memory("in/x.flac", "out/y.mp3");
+            let dir = Dir::new("in/x.flac", "out/y.mp3");
             let mut file_ops = FileOps::default();
 
             if is_denied {
                 file_ops.hard_link = denied;
             } else {
-                dir.memory().basic(true);
+                dir.memory.basic(true);
             }
 
             assert_eq!(convert_and_trash(&dir, file_ops), None);
@@ -2202,7 +2182,7 @@ mod tests {
 
     #[test]
     fn name_taken_in_the_trash_is_not_replaced() {
-        let dir = Dir::in_memory("in/x.flac", "out/y.mp3");
+        let dir = Dir::new("in/x.flac", "out/y.mp3");
 
         let file_ops = FileOps {
             // Something else takes the name which was free just before.
@@ -2227,8 +2207,8 @@ mod tests {
     /// over the name which was reserved for it in the trash.
     fn before_trash_rename(dir: &Dir, then: impl FnOnce(&Memory) + Send + 'static) {
         let reserved = dir.path("trash/x (1).flac");
-        dir.memory().basic(true);
-        before_change(dir.memory(), move |fs| fs.exists(&reserved), then);
+        dir.memory.basic(true);
+        before_change(&dir.memory, move |fs| fs.exists(&reserved), then);
     }
 
     #[test]
@@ -2251,7 +2231,7 @@ mod tests {
         ];
 
         for (file_ops, rename_fails) in cases {
-            let dir = Dir::in_memory("in/x.flac", "out/y.mp3");
+            let dir = Dir::new("in/x.flac", "out/y.mp3");
 
             before_trash_rename(&dir, move |fs| {
                 if rename_fails {
@@ -2264,7 +2244,7 @@ mod tests {
                 Some("1 of 1 files could not be trashed")
             );
 
-            assert_eq!(dir.memory().fail(0, 0), rename_fails);
+            assert_eq!(dir.memory.fail(0, 0), rename_fails);
             assert_eq!(dir.read("in/x.flac"), "new");
             assert_eq!(dir.list("trash"), ["x.flac"]);
         }
@@ -2272,7 +2252,7 @@ mod tests {
 
     #[test]
     fn source_is_kept_in_the_trash_if_its_rename_is_reported_as_failed() {
-        let dir = Dir::in_memory("in/x.flac", "out/y.mp3");
+        let dir = Dir::new("in/x.flac", "out/y.mp3");
         let from = dir.path("in/x.flac");
         let to = dir.path("trash/x (1).flac");
 
@@ -2282,7 +2262,7 @@ mod tests {
         });
 
         assert!(convert_and_trash(&dir, FileOps::default()).is_some());
-        assert!(dir.memory().fail(0, 0));
+        assert!(dir.memory.fail(0, 0));
         assert!(dir.list("in").is_empty());
         assert_eq!(dir.read("trash/x (1).flac"), "new");
     }
@@ -2290,8 +2270,10 @@ mod tests {
     #[test]
     fn hard_linked_destination_lets_source_be_trashed() {
         let dir = Dir::new("in/x.mp3", "out/y.mp3");
-        fs::create_dir(dir.path("trash")).unwrap();
-        fs::hard_link(dir.path("in/x.mp3"), dir.path("out/x.mp3")).unwrap();
+        dir.fs.create_dir_all(dir.path("trash")).unwrap();
+        dir.fs
+            .hard_link(dir.path("in/x.mp3"), dir.path("out/x.mp3"))
+            .unwrap();
 
         run_all(Config {
             force: false,
@@ -2305,15 +2287,12 @@ mod tests {
         assert_eq!(dir.list("trash"), ["x.mp3"]);
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinks_between_source_and_destination_are_kept() {
-        use std::os::unix::fs::symlink;
-
         for (file, link) in [("in/x.mp3", "out/x.mp3"), ("out/x.mp3", "in/x.mp3")] {
             let dir = Dir::new(file, "out/y.mp3");
-            fs::create_dir(dir.path("trash")).unwrap();
-            symlink(dir.path(file), dir.path(link)).unwrap();
+            dir.fs.create_dir_all(dir.path("trash")).unwrap();
+            dir.fs.symlink(dir.path(file), dir.path(link)).unwrap();
 
             for force in [false, true] {
                 // With `--force`, a link to the source is replaced by the file.
@@ -2337,13 +2316,18 @@ mod tests {
 
     #[test]
     fn source_differs_from_destination_in_case() {
-        for force in [false, true] {
-            let dir = Dir::new("in/x.MP3", "out/y.mp3");
-            fs::create_dir(dir.path("trash")).unwrap();
-            let ignores_case = dir.path("in/x.mp3").exists();
+        for (force, ignores_case) in [(false, false), (false, true), (true, false), (true, true)] {
+            let memory = Memory::new();
+            memory.case_sensitive(!ignores_case);
+
+            let dir = Dir::new_in(memory, "in/x.MP3", "out/y.mp3");
+            dir.fs.create_dir_all(dir.path("trash")).unwrap();
+            assert_eq!(dir.fs.exists(dir.path("in/x.mp3")), ignores_case);
 
             if !ignores_case {
-                fs::hard_link(dir.path("in/x.MP3"), dir.path("in/x.mp3")).unwrap();
+                dir.fs
+                    .hard_link(dir.path("in/x.MP3"), dir.path("in/x.mp3"))
+                    .unwrap();
             }
 
             run_all(Config {
@@ -2395,8 +2379,10 @@ mod tests {
         (result.err().map(|e| e.to_string()), diagnostics)
     }
 
-    /// Checks that `path` is an error, which only `--keep-going` skips.
-    fn assert_unreadable(dir: &Dir, path: &str, message: &str) {
+    /// Checks that `path` is an error, which only `--keep-going` skips. Before
+    /// each run `prepare` is called.
+    fn assert_unreadable(dir: &Dir, path: &Path, message: &str, prepare: impl Fn()) {
+        prepare();
         let (error, diagnostics) = run_diagnosed(&dir.config());
         assert_eq!(error.as_deref(), Some("Aborting due to 1 errors"));
 
@@ -2404,7 +2390,7 @@ mod tests {
             panic!("{diagnostics:?}");
         };
 
-        assert_eq!(Path::new(file), dir.path(path));
+        assert_eq!(Path::new(file), path);
         assert!(actual.starts_with(message), "{actual}");
         assert_eq!(dir.read("out/x.mp3"), "old");
 
@@ -2413,6 +2399,7 @@ mod tests {
             ..dir.config()
         };
 
+        prepare();
         let (error, diagnostics) = run_diagnosed(&config);
         assert_eq!(error, None);
         assert_eq!(diagnostics.len(), 1);
@@ -2421,11 +2408,26 @@ mod tests {
 
     #[test]
     fn broken_archive_is_an_error_for_that_archive() {
-        for name in ["in/a.zip", "in/a.7z", "in/a.rar"] {
+        for name in ["in/a.zip", "in/a.7z"] {
             let dir = Dir::new("in/x.mp3", "out/x.mp3");
-            fs::write(dir.path(name), "not an archive").unwrap();
-            assert_unreadable(&dir, name, "Cannot read archive: ");
+            dir.fs.write(dir.path(name), "not an archive").unwrap();
+            assert_unreadable(&dir, &dir.path(name), "Cannot read archive: ", || {});
         }
+    }
+
+    /// The unrar library opens the path itself, so the archive also has to be on
+    /// the real disk.
+    #[test]
+    fn broken_rar_archive_is_an_error_for_that_archive() {
+        let path = env::temp_dir().join(format!("audiovert-test-{}.rar", process::id()));
+
+        let mut dir = Dir::new("in/x.mp3", "out/x.mp3");
+        dir.memory.put(&path, b"not an archive").unwrap();
+        dir.paths.push(path.clone());
+
+        fs::write(&path, "not an archive").unwrap();
+        assert_unreadable(&dir, &path, "Cannot read archive: ", || {});
+        fs::remove_file(&path).unwrap();
     }
 
     /// A zip archive with an empty entry of each name.
@@ -2467,7 +2469,9 @@ mod tests {
     #[test]
     fn unsafe_entry_names_are_warned_about() {
         let dir = Dir::new("in/x.mp3", "out/x.mp3");
-        fs::write(dir.path("in/a.zip"), zip(&["../b.mp3", "c.mp3"])).unwrap();
+        dir.fs
+            .write(dir.path("in/a.zip"), zip(&["../b.mp3", "c.mp3"]))
+            .unwrap();
 
         let (error, diagnostics) = run_diagnosed(&dir.config());
         assert_eq!(error, None);
@@ -2498,32 +2502,26 @@ mod tests {
         assert_eq!(dir.read("out/x.mp3"), "new");
     }
 
-    #[cfg(unix)]
     #[test]
     fn unreadable_directory_is_an_error_for_that_directory() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = Dir::new("in/x.mp3", "out/x.mp3");
         let locked = dir.path("in/locked");
-        fs::create_dir(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        dir.fs.create_dir_all(&locked).unwrap();
 
-        // Permissions don't apply to root.
-        if fs::read_dir(&locked).is_err() {
-            assert_unreadable(&dir, "in/locked", "Cannot read: Permission denied");
-        }
-
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        // Permissions are not enforced in memory. The directory it is in is
+        // read first.
+        assert_unreadable(&dir, &locked, "Cannot read: permission denied", || {
+            _ = dir.memory.fail_reads(1, 1, io::ErrorKind::PermissionDenied);
+        });
     }
 
-    #[cfg(unix)]
     #[test]
     fn symlinks_which_are_not_followed_are_warned_about() {
-        use std::os::unix::fs::symlink;
-
         let dir = Dir::new("in/x.mp3", "out/x.mp3");
-        symlink(dir.path("out"), dir.path("in/dir")).unwrap();
-        symlink("missing.mp3", dir.path("in/dangling.mp3")).unwrap();
+        dir.fs.symlink(dir.path("out"), dir.path("in/dir")).unwrap();
+        dir.fs
+            .symlink("missing.mp3", dir.path("in/dangling.mp3"))
+            .unwrap();
 
         let (error, mut diagnostics) = run_diagnosed(&dir.config());
         diagnostics.sort_by(|a, b| a.1.cmp(&b.1));
@@ -2577,8 +2575,10 @@ mod tests {
     #[test]
     fn trash_below_the_input_is_left_out() {
         let dir = Dir::new("in/x.flac", "out/y.mp3");
-        fs::create_dir_all(dir.path("in/a/trash")).unwrap();
-        fs::write(dir.path("in/a/trash/old.flac"), "old").unwrap();
+        dir.fs.create_dir_all(dir.path("in/a/trash")).unwrap();
+        dir.fs
+            .write(dir.path("in/a/trash/old.flac"), "old")
+            .unwrap();
 
         for trash_source in [false, true, true] {
             let notes = run_noted(Config {
@@ -2599,8 +2599,8 @@ mod tests {
     fn output_given_as_a_path_is_searched() {
         for given in ["in/out", "in/out/b"] {
             let dir = Dir::new("in/x.mp3", "in/y.mp3");
-            fs::create_dir_all(dir.path("in/out/b")).unwrap();
-            fs::write(dir.path("in/out/b/z.mp3"), "z").unwrap();
+            dir.fs.create_dir_all(dir.path("in/out/b")).unwrap();
+            dir.fs.write(dir.path("in/out/b/z.mp3"), "z").unwrap();
 
             let notes = run_noted(Config {
                 paths: vec![dir.path("in"), dir.path(given)],
@@ -2626,29 +2626,30 @@ mod tests {
 
             assert!(notes.is_empty(), "{notes:?}");
             assert_eq!(dir.list("in"), ["x.flac", "x.mp3", "y.mp3"]);
-            fs::remove_file(dir.path("in/x.mp3")).unwrap();
+            dir.fs.remove_file(dir.path("in/x.mp3")).unwrap();
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn output_is_left_out_unread_and_through_symlinks() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
-
         let dir = Dir::new("in/x.mp3", "out/x.mp3");
-        let locked = dir.path("in/sorted/locked");
-        fs::create_dir_all(&locked).unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        symlink(dir.path("in/sorted"), dir.path("link")).unwrap();
+        dir.fs.create_dir_all(dir.path("in/sorted/a")).unwrap();
+        dir.fs
+            .symlink(dir.path("in/sorted"), dir.path("link"))
+            .unwrap();
+
+        // Only the searched directory can be read.
+        let kind = io::ErrorKind::PermissionDenied;
+        _ = dir.memory.fail_reads(1, usize::MAX, kind);
 
         let (error, diagnostics) = run_diagnosed(&Config {
             to_dir: Some(dir.path("link")),
             ..dir.config()
         });
 
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!dir.memory.fail_reads(0, 0, kind));
         assert_eq!(error, None);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
-        assert_eq!(dir.list("in/sorted"), ["locked", "x.mp3"]);
+        assert_eq!(dir.list("in/sorted"), ["a", "x.mp3"]);
     }
 }
