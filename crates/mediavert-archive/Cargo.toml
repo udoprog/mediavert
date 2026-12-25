@@ -19,7 +19,7 @@ unrar = "0.5.8"
 zip.workspace = true
 sevenz-rust2 = "0.29.0"
 relative-path.workspace = true
-terrarium-core = "1.0.0"
+terrarium-core = "1.1.1"
 
 [dev-dependencies]
-terrarium = "0.10.1"
+terrarium = "0.11.1"

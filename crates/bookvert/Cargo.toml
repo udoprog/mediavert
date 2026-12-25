@@ -25,4 +25,4 @@ zip.workspace = true
 relative-path.workspace = true
 because = "0.2.3"
 fanfare = { version = "0.3.3", default-features = false, features = ["clap"] }
-terrarium = "0.10.1"
+terrarium = "0.11.1"

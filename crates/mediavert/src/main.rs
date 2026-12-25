@@ -119,7 +119,11 @@ fn main() -> ExitCode {
     }
 
     let app = App::builder("mediavert").flags(flags).start();
-    let fs = Filesystem::from(Real);
+    #[allow(
+        clippy::disallowed_types,
+        reason = "`main` makes the filesystem which is passed down"
+    )]
+    let fs = Filesystem::from(Real::new());
 
     app.run(|scope| match &opts.command {
         Command::Books(books) => {

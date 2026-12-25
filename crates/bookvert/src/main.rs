@@ -28,7 +28,11 @@ struct Opts {
 fn main() -> ExitCode {
     let opts = Opts::parse();
     let app = App::builder("bookvert").flags(opts.flags).start();
-    let fs = Filesystem::from(Real);
+    #[allow(
+        clippy::disallowed_types,
+        reason = "`main` makes the filesystem which is passed down"
+    )]
+    let fs = Filesystem::from(Real::new());
     app.run(|scope| bookvert::cli::entry(scope, &fs, &opts.inner))
 }
 

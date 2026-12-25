@@ -30,7 +30,11 @@ fn main() -> ExitCode {
     let mut flags = opts.flags;
     flags.verbose |= opts.inner.is_dry_run();
     let app = App::builder("audiovert").flags(flags).start();
-    let fs = Filesystem::from(Real);
+    #[allow(
+        clippy::disallowed_types,
+        reason = "`main` makes the filesystem which is passed down"
+    )]
+    let fs = Filesystem::from(Real::new());
     app.run(|scope| audiovert::cli::entry(scope, &fs, &opts.inner))
 }
 
