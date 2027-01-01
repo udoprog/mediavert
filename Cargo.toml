@@ -4,7 +4,7 @@ members = ["crates/*", "site"]
 default-members = ["crates/mediavert"]
 
 [workspace.dependencies]
-archive = { package = "mediavert-archive", path = "crates/mediavert-archive", version = "0.0.13" }
+archive = { package = "mediavert-archive", path = "crates/mediavert-archive", version = "0.0.14" }
 clap = { version = "4.6.10", features = ["derive", "unicode", "wrap_help"] }
 relative-path = "2.1.0"
 zip = "9.10.0"

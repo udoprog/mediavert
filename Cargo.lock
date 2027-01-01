@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "audiovert"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "because",
  "clap",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "bookvert"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "because",
  "clap",
@@ -1263,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "mediavert"
-version = "0.0.16"
+version = "0.0.17"
 dependencies = [
  "audiovert",
  "bookvert",
@@ -1274,7 +1274,7 @@ dependencies = [
 
 [[package]]
 name = "mediavert-archive"
-version = "0.0.13"
+version = "0.0.14"
 dependencies = [
  "relative-path",
  "sevenz-rust2",

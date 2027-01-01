@@ -1,6 +1,6 @@
 [package]
 name = "mediavert"
-version = "0.0.16"
+version = "0.0.17"
 authors = ["John-John Tedro <udoprog@tedro.se>"]
 edition = "2024"
 description = "A tool to perform batch conversion of media"
@@ -15,8 +15,8 @@ categories = ["command-line-utilities"]
 workspace = true
 
 [dependencies]
-bookvert = { path = "../bookvert", version = "0.0.16" }
-audiovert = { path = "../audiovert", version = "0.0.16" }
+bookvert = { path = "../bookvert", version = "0.0.17" }
+audiovert = { path = "../audiovert", version = "0.0.17" }
 clap.workspace = true
 fanfare = { version = "0.3.3", default-features = false, features = ["clap"] }
 terrarium = "0.11.1"
